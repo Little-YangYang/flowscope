@@ -1,0 +1,9 @@
+[package]
+name = "flowscope"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flowscope-common = { workspace = true }
+anyhow = { workspace = true }

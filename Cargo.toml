@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["flowscope", "flowscope-common"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Little-YangYang"]
+repository = "https://github.com/Little-YangYang/flowscope"
+
+[workspace.dependencies]
+flowscope-common = { path = "flowscope-common" }
+anyhow = "1.0"
