@@ -1,0 +1,14 @@
+[package]
+name = "flowscope-ebpf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "flowscope"
+path = "src/main.rs"
+
+[dependencies]
+aya-ebpf = { workspace = true }
+aya-log-ebpf = { workspace = true }
+flowscope-common = { workspace = true }

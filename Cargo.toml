@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["flowscope", "flowscope-common"]
+members = ["flowscope", "flowscope-common", "flowscope-ebpf"]
+default-members = ["flowscope", "flowscope-common"]
 
 [workspace.package]
 version = "0.0.0"
@@ -11,4 +12,16 @@ repository = "https://github.com/Little-YangYang/flowscope"
 
 [workspace.dependencies]
 flowscope-common = { path = "flowscope-common" }
+aya-ebpf = "0.1.1"
+aya-log-ebpf = "0.1.1"
 anyhow = "1.0"
+
+# The eBPF crate is built for bpfel-unknown-none via aya-build; tune it here
+# because Cargo only honours profile overrides from the workspace root.
+[profile.dev.package.flowscope-ebpf]
+opt-level = 3
+
+[profile.release.package.flowscope-ebpf]
+opt-level = 3
+codegen-units = 1
+debug = false
