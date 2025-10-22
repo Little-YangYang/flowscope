@@ -12,3 +12,4 @@ path = "src/main.rs"
 aya-ebpf = { workspace = true }
 aya-log-ebpf = { workspace = true }
 flowscope-common = { workspace = true }
+network-types = { workspace = true }
