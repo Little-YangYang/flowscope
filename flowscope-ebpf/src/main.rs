@@ -19,6 +19,10 @@ use network_types::{
 #[map]
 static PACKETS: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
 
+/// Per-protocol byte counts, indexed by the PROTO_* constants.
+#[map]
+static BYTES: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
+
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
     let start = ctx.data();
@@ -33,7 +37,6 @@ fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
 pub fn flowscope(ctx: XdpContext) -> u32 {
     match try_flowscope(&ctx) {
         Ok(action) => action,
-        // Never drop traffic on a parse error: this is an observability probe.
         Err(()) => xdp_action::XDP_PASS,
     }
 }
@@ -52,8 +55,12 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
         _ => PROTO_OTHER,
     };
 
-    if let Some(counter) = PACKETS.get_ptr_mut(bucket) {
-        unsafe { *counter += 1 };
+    let len = (ctx.data_end() - ctx.data()) as u64;
+    if let Some(p) = PACKETS.get_ptr_mut(bucket) {
+        unsafe { *p += 1 };
+    }
+    if let Some(b) = BYTES.get_ptr_mut(bucket) {
+        unsafe { *b += len };
     }
 
     Ok(xdp_action::XDP_PASS)

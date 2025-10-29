@@ -6,7 +6,7 @@ use aya::{
     programs::{Xdp, XdpFlags},
 };
 use aya_log::EbpfLogger;
-use flowscope_common::MAX_PROTOS;
+use flowscope_common::{MAX_PROTOS, PROTO_NAMES};
 use log::{info, warn};
 
 #[tokio::main]
@@ -40,12 +40,19 @@ async fn main() -> Result<()> {
 
     let packets: PerCpuArray<_, u64> =
         PerCpuArray::try_from(ebpf.take_map("PACKETS").context("PACKETS map missing")?)?;
+    let bytes: PerCpuArray<_, u64> =
+        PerCpuArray::try_from(ebpf.take_map("BYTES").context("BYTES map missing")?)?;
+
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut total = 0u64;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        info!("---- protocol breakdown ----");
         for proto in 0..MAX_PROTOS {
-            total += packets.get(&proto, 0)?.iter().sum::<u64>();
+            let pkts: u64 = packets.get(&proto, 0)?.iter().sum();
+            let byts: u64 = bytes.get(&proto, 0)?.iter().sum();
+            info!(
+                "{:>5}  {:>12} pkts  {:>14} bytes",
+                PROTO_NAMES[proto as usize], pkts, byts
+            );
         }
-        info!("packets seen: {total}");
     }
 }
