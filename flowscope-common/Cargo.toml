@@ -4,4 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Enabled by the user-space crate so the shared types can implement aya::Pod.
+user = ["dep:aya"]
+
 [dependencies]
+aya = { workspace = true, optional = true }
