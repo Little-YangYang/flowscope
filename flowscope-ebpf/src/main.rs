@@ -5,23 +5,30 @@ use core::mem;
 
 use aya_ebpf::{
     bindings::xdp_action,
+    helpers::bpf_ktime_get_ns,
     macros::{map, xdp},
-    maps::PerCpuArray,
+    maps::{HashMap, PerCpuArray},
     programs::XdpContext,
 };
-use flowscope_common::{MAX_PROTOS, PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP};
+use flowscope_common::{
+    FlowKey, FlowStats, MAX_PROTOS, PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP,
+};
 use network_types::{
     eth::{EthHdr, EtherType},
     ip::{IpProto, Ipv4Hdr},
+    tcp::TcpHdr,
+    udp::UdpHdr,
 };
 
-/// Per-protocol packet counts, indexed by the PROTO_* constants.
 #[map]
 static PACKETS: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
 
-/// Per-protocol byte counts, indexed by the PROTO_* constants.
 #[map]
 static BYTES: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
+
+/// Per-flow statistics keyed by the 5-tuple.
+#[map]
+static FLOWS: HashMap<FlowKey, FlowStats> = HashMap::with_max_entries(65536, 0);
 
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
@@ -48,7 +55,8 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     let ip: *const Ipv4Hdr = ptr_at(ctx, EthHdr::LEN)?;
-    let bucket = match unsafe { (*ip).proto } {
+    let proto = unsafe { (*ip).proto };
+    let bucket = match proto {
         IpProto::Tcp => PROTO_TCP,
         IpProto::Udp => PROTO_UDP,
         IpProto::Icmp => PROTO_ICMP,
@@ -61,6 +69,41 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     }
     if let Some(b) = BYTES.get_ptr_mut(bucket) {
         unsafe { *b += len };
+    }
+
+    // IPv4 options are not parsed; assume a 20-byte header.
+    let l4_off = EthHdr::LEN + Ipv4Hdr::LEN;
+    let (src_port, dst_port) = match proto {
+        IpProto::Tcp => {
+            let tcp: *const TcpHdr = ptr_at(ctx, l4_off)?;
+            unsafe { ((*tcp).source, (*tcp).dest) }
+        }
+        IpProto::Udp => {
+            let udp: *const UdpHdr = ptr_at(ctx, l4_off)?;
+            unsafe { ((*udp).source, (*udp).dest) }
+        }
+        _ => (0, 0),
+    };
+
+    let key = FlowKey {
+        src_addr: unsafe { (*ip).src_addr },
+        dst_addr: unsafe { (*ip).dst_addr },
+        src_port,
+        dst_port,
+        protocol: proto as u8,
+        _pad: [0; 3],
+    };
+
+    let now = unsafe { bpf_ktime_get_ns() };
+    if let Some(stats) = unsafe { FLOWS.get_ptr_mut(&key) } {
+        unsafe {
+            (*stats).packets += 1;
+            (*stats).bytes += len;
+            (*stats).last_seen_ns = now;
+        }
+    } else {
+        let stats = FlowStats::new(len, now);
+        let _ = FLOWS.insert(&key, &stats, 0);
     }
 
     Ok(xdp_action::XDP_PASS)

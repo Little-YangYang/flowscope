@@ -50,5 +50,30 @@ impl FlowKey {
     }
 }
 
+/// Per-flow counters maintained in the kernel and read back by user space.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlowStats {
+    pub packets: u64,
+    pub bytes: u64,
+    pub first_seen_ns: u64,
+    pub last_seen_ns: u64,
+}
+
+impl FlowStats {
+    /// Initial stats for a freshly observed flow of `bytes` bytes at `now_ns`.
+    pub const fn new(bytes: u64, now_ns: u64) -> Self {
+        Self {
+            packets: 1,
+            bytes,
+            first_seen_ns: now_ns,
+            last_seen_ns: now_ns,
+        }
+    }
+}
+
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowKey {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for FlowStats {}
