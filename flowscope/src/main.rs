@@ -1,12 +1,13 @@
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aya::{
-    maps::PerCpuArray,
+    maps::HashMap as AyaHashMap,
     programs::{Xdp, XdpFlags},
 };
 use aya_log::EbpfLogger;
-use flowscope_common::{MAX_PROTOS, PROTO_NAMES};
+use flowscope_common::{FlowKey, FlowStats};
 use log::{info, warn};
 
 #[tokio::main]
@@ -38,20 +39,27 @@ async fn main() -> Result<()> {
 
     info!("attached XDP program to {iface}; press Ctrl-C to stop");
 
-    let packets: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(ebpf.take_map("PACKETS").context("PACKETS map missing")?)?;
-    let bytes: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(ebpf.take_map("BYTES").context("BYTES map missing")?)?;
+    let flows: AyaHashMap<_, FlowKey, FlowStats> =
+        AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
 
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        info!("---- protocol breakdown ----");
-        for proto in 0..MAX_PROTOS {
-            let pkts: u64 = packets.get(&proto, 0)?.iter().sum();
-            let byts: u64 = bytes.get(&proto, 0)?.iter().sum();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        info!("---- active flows ----");
+        for entry in flows.iter() {
+            let (key, stats) = entry?;
+            let src = format!(
+                "{}:{}",
+                Ipv4Addr::from(u32::from_be(key.src_addr)),
+                u16::from_be(key.src_port)
+            );
+            let dst = format!(
+                "{}:{}",
+                Ipv4Addr::from(u32::from_be(key.dst_addr)),
+                u16::from_be(key.dst_port)
+            );
             info!(
-                "{:>5}  {:>12} pkts  {:>14} bytes",
-                PROTO_NAMES[proto as usize], pkts, byts
+                "{src:>21} -> {dst:<21} proto={:<3} {:>10} pkts {:>12} bytes",
+                key.protocol, stats.packets, stats.bytes
             );
         }
     }
