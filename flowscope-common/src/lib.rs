@@ -51,6 +51,9 @@ impl FlowKey {
 }
 
 /// Per-flow counters maintained in the kernel and read back by user space.
+///
+/// `syn`/`fin`/`rst` count the number of TCP segments on the flow carrying
+/// that control flag, which is enough to spot scans and half-open connections.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlowStats {
@@ -58,6 +61,10 @@ pub struct FlowStats {
     pub bytes: u64,
     pub first_seen_ns: u64,
     pub last_seen_ns: u64,
+    pub syn: u32,
+    pub fin: u32,
+    pub rst: u32,
+    pub _pad: u32,
 }
 
 impl FlowStats {
@@ -68,6 +75,10 @@ impl FlowStats {
             bytes,
             first_seen_ns: now_ns,
             last_seen_ns: now_ns,
+            syn: 0,
+            fin: 0,
+            rst: 0,
+            _pad: 0,
         }
     }
 }

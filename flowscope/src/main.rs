@@ -58,8 +58,8 @@ async fn main() -> Result<()> {
                 u16::from_be(key.dst_port)
             );
             info!(
-                "{src:>21} -> {dst:<21} proto={:<3} {:>10} pkts {:>12} bytes",
-                key.protocol, stats.packets, stats.bytes
+                "{src:>21} -> {dst:<21} proto={:<3} {:>9} pkts {:>12} bytes  S{} F{} R{}",
+                key.protocol, stats.packets, stats.bytes, stats.syn, stats.fin, stats.rst
             );
         }
     }

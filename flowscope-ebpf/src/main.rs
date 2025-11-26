@@ -73,17 +73,31 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
 
     // IPv4 options are not parsed; assume a 20-byte header.
     let l4_off = EthHdr::LEN + Ipv4Hdr::LEN;
-    let (src_port, dst_port) = match proto {
+    let mut src_port = 0u16;
+    let mut dst_port = 0u16;
+    let mut syn = 0u32;
+    let mut fin = 0u32;
+    let mut rst = 0u32;
+    match proto {
         IpProto::Tcp => {
             let tcp: *const TcpHdr = ptr_at(ctx, l4_off)?;
-            unsafe { ((*tcp).source, (*tcp).dest) }
+            unsafe {
+                src_port = (*tcp).source;
+                dst_port = (*tcp).dest;
+                syn = ((*tcp).syn() != 0) as u32;
+                fin = ((*tcp).fin() != 0) as u32;
+                rst = ((*tcp).rst() != 0) as u32;
+            }
         }
         IpProto::Udp => {
             let udp: *const UdpHdr = ptr_at(ctx, l4_off)?;
-            unsafe { ((*udp).source, (*udp).dest) }
+            unsafe {
+                src_port = (*udp).source;
+                dst_port = (*udp).dest;
+            }
         }
-        _ => (0, 0),
-    };
+        _ => {}
+    }
 
     let key = FlowKey {
         src_addr: unsafe { (*ip).src_addr },
@@ -100,9 +114,15 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
             (*stats).packets += 1;
             (*stats).bytes += len;
             (*stats).last_seen_ns = now;
+            (*stats).syn += syn;
+            (*stats).fin += fin;
+            (*stats).rst += rst;
         }
     } else {
-        let stats = FlowStats::new(len, now);
+        let mut stats = FlowStats::new(len, now);
+        stats.syn = syn;
+        stats.fin = fin;
+        stats.rst = rst;
         let _ = FLOWS.insert(&key, &stats, 0);
     }
 
