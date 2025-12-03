@@ -21,6 +21,13 @@ pub const PROTO_OTHER: u32 = 3;
 /// above.
 pub const PROTO_NAMES: [&str; 4] = ["tcp", "udp", "icmp", "other"];
 
+/// TCP control-flag bits, as packed into `PacketEvent::tcp_flags`.
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
 /// 5-tuple identifying a unidirectional IPv4 flow.
 ///
 /// Used directly as an eBPF hash-map key, so it must be `repr(C)` and free of
@@ -83,8 +90,27 @@ impl FlowStats {
     }
 }
 
+/// A single packet's metadata, streamed from the kernel to user space through
+/// a ring buffer. Kept compact (24 bytes, 8-byte aligned, no implicit padding)
+/// so the ring buffer holds as many events as possible.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PacketEvent {
+    pub timestamp_ns: u64,
+    pub src_addr: u32,
+    pub dst_addr: u32,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub len: u16,
+    pub protocol: u8,
+    pub tcp_flags: u8,
+}
+
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowKey {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowStats {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for PacketEvent {}
