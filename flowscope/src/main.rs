@@ -9,12 +9,14 @@ use aya::{
 };
 use aya_log::EbpfLogger;
 use flowscope_common::{FlowKey, FlowStats, PacketEvent};
-use log::{debug, info, warn};
 use tokio::io::unix::AsyncFd;
+use tracing::{debug, info, warn};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    env_logger::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
 
     let iface = std::env::args()
         .nth(1)
@@ -75,7 +77,10 @@ async fn main() -> Result<()> {
     }
 }
 
-fn dump_flows(flows: &AyaHashMap<aya::maps::MapData, FlowKey, FlowStats>, events_seen: u64) -> Result<()> {
+fn dump_flows(
+    flows: &AyaHashMap<aya::maps::MapData, FlowKey, FlowStats>,
+    events_seen: u64,
+) -> Result<()> {
     info!("---- active flows ({events_seen} packet events streamed) ----");
     for entry in flows.iter() {
         let (key, stats) = entry?;
