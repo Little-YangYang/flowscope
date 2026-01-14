@@ -12,6 +12,7 @@ use flowscope_common::{FlowKey, FlowStats, PacketEvent};
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
+mod analysis;
 mod flow;
 
 #[tokio::main]
@@ -75,6 +76,10 @@ async fn main() -> Result<()> {
                         f.fin,
                         f.rst,
                     );
+                }
+                info!("---- top talkers ----");
+                for t in analysis::top_talkers(&flows, 10) {
+                    info!("{:>15} {:>9} pkts {:>12} bytes", t.addr.to_string(), t.packets, t.bytes);
                 }
             }
             guard = async_fd.readable_mut() => {
