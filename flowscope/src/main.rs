@@ -8,11 +8,13 @@ use aya::{
     programs::{Xdp, XdpFlags},
 };
 use aya_log::EbpfLogger;
+use clap::Parser;
 use flowscope_common::{FlowKey, FlowStats, PacketEvent};
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
 mod analysis;
+mod cli;
 mod flow;
 
 #[tokio::main]
@@ -21,9 +23,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let iface = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| flowscope_common::DEFAULT_IFACE.to_string());
+    let args = cli::Args::parse();
 
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
@@ -41,19 +41,20 @@ async fn main() -> Result<()> {
         .try_into()?;
     program.load()?;
     program
-        .attach(&iface, XdpFlags::default())
+        .attach(&args.iface, XdpFlags::default())
         .context("failed to attach XDP (virtual ifaces may need XdpFlags::SKB_MODE)")?;
 
-    info!("attached XDP program to {iface}; press Ctrl-C to stop");
+    info!("attached XDP program to {}; press Ctrl-C to stop", args.iface);
 
     let flows_map: AyaHashMap<_, FlowKey, FlowStats> =
         AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
-    let mut flow_table = flow::FlowTable::new(flows_map, Duration::from_secs(60));
+    let mut flow_table =
+        flow::FlowTable::new(flows_map, Duration::from_secs(args.idle_timeout));
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
     let mut async_fd = AsyncFd::new(ring)?;
 
     let mut events_seen: u64 = 0;
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tick = tokio::time::interval(Duration::from_secs(args.interval));
 
     loop {
         tokio::select! {
@@ -78,7 +79,7 @@ async fn main() -> Result<()> {
                     );
                 }
                 info!("---- top talkers ----");
-                for t in analysis::top_talkers(&flows, 10) {
+                for t in analysis::top_talkers(&flows, args.top) {
                     info!("{:>15} {:>9} pkts {:>12} bytes", t.addr.to_string(), t.packets, t.bytes);
                 }
             }
