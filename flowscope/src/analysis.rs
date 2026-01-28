@@ -7,10 +7,12 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use serde::Serialize;
+
 use crate::flow::Flow;
 
 /// Per-host traffic totals, aggregated across all of a host's source flows.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HostTotal {
     pub addr: IpAddr,
     pub packets: u64,

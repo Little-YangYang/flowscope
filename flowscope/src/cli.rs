@@ -1,6 +1,15 @@
 //! Command-line interface, parsed with `clap`'s derive API.
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+/// Report rendering format.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// Human-readable aligned columns.
+    Table,
+    /// Machine-readable JSON document.
+    Json,
+}
 
 /// flowscope — an eBPF/XDP flow monitor.
 #[derive(Parser, Debug)]
@@ -21,4 +30,8 @@ pub struct Args {
     /// Evict flows idle for longer than this many seconds.
     #[arg(long, default_value_t = 60)]
     pub idle_timeout: u64,
+
+    /// Output format for each report.
+    #[arg(short, long, value_enum, default_value = "table")]
+    pub format: Format,
 }

@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 mod analysis;
 mod cli;
 mod flow;
+mod output;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -59,29 +60,10 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let evicted = flow_table.evict_idle(flow::monotonic_ns())?;
+                let _evicted = flow_table.evict_idle(flow::monotonic_ns())?;
                 let flows = flow_table.snapshot()?;
-                info!(
-                    "---- active flows: {} ({events_seen} events streamed, {evicted} evicted) ----",
-                    flows.len()
-                );
-                for f in &flows {
-                    info!(
-                        "{:>21} -> {:<21} proto={:<3} {:>9} pkts {:>12} bytes  S{} F{} R{}",
-                        f.src.to_string(),
-                        f.dst.to_string(),
-                        f.protocol,
-                        f.packets,
-                        f.bytes,
-                        f.syn,
-                        f.fin,
-                        f.rst,
-                    );
-                }
-                info!("---- top talkers ----");
-                for t in analysis::top_talkers(&flows, args.top) {
-                    info!("{:>15} {:>9} pkts {:>12} bytes", t.addr.to_string(), t.packets, t.bytes);
-                }
+                let talkers = analysis::top_talkers(&flows, args.top);
+                output::render(args.format, &flows, &talkers, events_seen);
             }
             guard = async_fd.readable_mut() => {
                 let mut guard = guard?;

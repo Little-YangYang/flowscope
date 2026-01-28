@@ -10,9 +10,10 @@ use std::time::Duration;
 use anyhow::Result;
 use aya::maps::{HashMap as AyaHashMap, MapData};
 use flowscope_common::{FlowKey, FlowStats};
+use serde::Serialize;
 
 /// A decoded, owned snapshot of one unidirectional flow.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Flow {
     pub src: SocketAddr,
     pub dst: SocketAddr,
