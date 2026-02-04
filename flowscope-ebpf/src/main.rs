@@ -11,12 +11,12 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use flowscope_common::{
-    FlowKey, FlowStats, PacketEvent, MAX_PROTOS, PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP,
-    TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
+    FlowKey, FlowStats, PacketEvent, FAMILY_V4, FAMILY_V6, MAX_PROTOS, PROTO_ICMP, PROTO_OTHER,
+    PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
 };
 use network_types::{
     eth::{EthHdr, EtherType},
-    ip::{IpProto, Ipv4Hdr},
+    ip::{IpProto, Ipv4Hdr, Ipv6Hdr},
     tcp::TcpHdr,
     udp::UdpHdr,
 };
@@ -45,6 +45,16 @@ fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
     Ok((start + offset) as *const T)
 }
 
+#[inline(always)]
+fn bucket_for(proto: IpProto) -> u32 {
+    match proto {
+        IpProto::Tcp => PROTO_TCP,
+        IpProto::Udp => PROTO_UDP,
+        IpProto::Icmp | IpProto::Ipv6Icmp => PROTO_ICMP,
+        _ => PROTO_OTHER,
+    }
+}
+
 #[xdp]
 pub fn flowscope(ctx: XdpContext) -> u32 {
     match try_flowscope(&ctx) {
@@ -55,18 +65,49 @@ pub fn flowscope(ctx: XdpContext) -> u32 {
 
 fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     let eth: *const EthHdr = ptr_at(ctx, 0)?;
-    if unsafe { (*eth).ether_type } != EtherType::Ipv4 {
-        return Ok(xdp_action::XDP_PASS);
+    let ether_type = unsafe { (*eth).ether_type };
+
+    // Address slots are always 16 bytes; IPv4 lives in the first four.
+    let mut src_addr = [0u8; 16];
+    let mut dst_addr = [0u8; 16];
+    let family;
+    let proto;
+
+    match ether_type {
+        EtherType::Ipv4 => {
+            let ip: *const Ipv4Hdr = ptr_at(ctx, EthHdr::LEN)?;
+            proto = unsafe { (*ip).proto };
+            family = FAMILY_V4;
+            let s = unsafe { (*ip).src_addr }.to_ne_bytes();
+            let d = unsafe { (*ip).dst_addr }.to_ne_bytes();
+            src_addr[0] = s[0];
+            src_addr[1] = s[1];
+            src_addr[2] = s[2];
+            src_addr[3] = s[3];
+            dst_addr[0] = d[0];
+            dst_addr[1] = d[1];
+            dst_addr[2] = d[2];
+            dst_addr[3] = d[3];
+        }
+        EtherType::Ipv6 => {
+            let ip: *const Ipv6Hdr = ptr_at(ctx, EthHdr::LEN)?;
+            proto = unsafe { (*ip).next_hdr };
+            family = FAMILY_V6;
+            // Read the two 16-byte addresses straight off the wire to avoid the
+            // `in6_addr` union; src sits 8 bytes into the v6 header, dst 24.
+            let s: *const [u8; 16] = ptr_at(ctx, EthHdr::LEN + 8)?;
+            let d: *const [u8; 16] = ptr_at(ctx, EthHdr::LEN + 24)?;
+            src_addr = unsafe { *s };
+            dst_addr = unsafe { *d };
+        }
+        _ => return Ok(xdp_action::XDP_PASS),
     }
 
-    let ip: *const Ipv4Hdr = ptr_at(ctx, EthHdr::LEN)?;
-    let proto = unsafe { (*ip).proto };
-    let bucket = match proto {
-        IpProto::Tcp => PROTO_TCP,
-        IpProto::Udp => PROTO_UDP,
-        IpProto::Icmp => PROTO_ICMP,
-        _ => PROTO_OTHER,
+    let l3_len = match family {
+        FAMILY_V4 => Ipv4Hdr::LEN,
+        _ => Ipv6Hdr::LEN,
     };
+    let bucket = bucket_for(proto);
 
     let len = (ctx.data_end() - ctx.data()) as u64;
     if let Some(p) = PACKETS.get_ptr_mut(bucket) {
@@ -76,8 +117,9 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
         unsafe { *b += len };
     }
 
-    // IPv4 options are not parsed; assume a 20-byte header.
-    let l4_off = EthHdr::LEN + Ipv4Hdr::LEN;
+    // IPv4 options / IPv6 extension headers are not parsed; assume the base
+    // header length computed above.
+    let l4_off = EthHdr::LEN + l3_len;
     let mut src_port = 0u16;
     let mut dst_port = 0u16;
     let mut tcp_flags = 0u8;
@@ -115,12 +157,13 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     let key = FlowKey {
-        src_addr: unsafe { (*ip).src_addr },
-        dst_addr: unsafe { (*ip).dst_addr },
+        src_addr,
+        dst_addr,
         src_port,
         dst_port,
         protocol: proto as u8,
-        _pad: [0; 3],
+        family,
+        _pad: [0; 2],
     };
 
     let now = unsafe { bpf_ktime_get_ns() };
@@ -154,6 +197,8 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
             len: len as u16,
             protocol: key.protocol,
             tcp_flags,
+            family,
+            _pad: [0; 7],
         });
         entry.submit(0);
     }

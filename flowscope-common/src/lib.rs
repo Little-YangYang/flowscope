@@ -28,31 +28,40 @@ pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
-/// 5-tuple identifying a unidirectional IPv4 flow.
+/// Address-family tag stored alongside the 16-byte address slots, so the same
+/// key/event layout can carry IPv4 and IPv6 flows.
+pub const FAMILY_V4: u8 = 4;
+pub const FAMILY_V6: u8 = 6;
+
+/// 5-tuple identifying a unidirectional flow, IPv4 or IPv6.
 ///
 /// Used directly as an eBPF hash-map key, so it must be `repr(C)` and free of
-/// implicit padding the verifier could leave uninitialised. Addresses and
-/// ports are stored in network byte order; user space converts on display.
+/// implicit padding the verifier could leave uninitialised. Addresses are 16
+/// bytes wide; an IPv4 address occupies the first four bytes with the rest
+/// zeroed and `family` set to [`FAMILY_V4`]. Addresses and ports are stored in
+/// network byte order; user space converts on display.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FlowKey {
-    pub src_addr: u32,
-    pub dst_addr: u32,
+    pub src_addr: [u8; 16],
+    pub dst_addr: [u8; 16],
     pub src_port: u16,
     pub dst_port: u16,
     pub protocol: u8,
-    pub _pad: [u8; 3],
+    pub family: u8,
+    pub _pad: [u8; 2],
 }
 
 impl FlowKey {
     pub const fn zeroed() -> Self {
         Self {
-            src_addr: 0,
-            dst_addr: 0,
+            src_addr: [0; 16],
+            dst_addr: [0; 16],
             src_port: 0,
             dst_port: 0,
             protocol: 0,
-            _pad: [0; 3],
+            family: 0,
+            _pad: [0; 2],
         }
     }
 }
@@ -91,19 +100,21 @@ impl FlowStats {
 }
 
 /// A single packet's metadata, streamed from the kernel to user space through
-/// a ring buffer. Kept compact (24 bytes, 8-byte aligned, no implicit padding)
-/// so the ring buffer holds as many events as possible.
+/// a ring buffer. Carries a 16-byte address pair plus a `family` tag so IPv4
+/// and IPv6 packets share one fixed 56-byte layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PacketEvent {
     pub timestamp_ns: u64,
-    pub src_addr: u32,
-    pub dst_addr: u32,
+    pub src_addr: [u8; 16],
+    pub dst_addr: [u8; 16],
     pub src_port: u16,
     pub dst_port: u16,
     pub len: u16,
     pub protocol: u8,
     pub tcp_flags: u8,
+    pub family: u8,
+    pub _pad: [u8; 7],
 }
 
 #[cfg(feature = "user")]

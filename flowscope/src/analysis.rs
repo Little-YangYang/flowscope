@@ -1,8 +1,5 @@
-//! Lightweight, allocation-friendly analytics over a flow snapshot.
-//!
-//! Everything here operates on a borrowed `&[Flow]` produced by
-//! [`crate::flow::FlowTable::snapshot`], so it stays decoupled from the kernel
-//! maps and is trivial to unit-test.
+//! Offline aggregation over decoded [`Flow`] records: top talkers and the
+//! heaviest individual flows.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -11,7 +8,7 @@ use serde::Serialize;
 
 use crate::flow::Flow;
 
-/// Per-host traffic totals, aggregated across all of a host's source flows.
+/// Traffic totals attributed to a single source host.
 #[derive(Clone, Debug, Serialize)]
 pub struct HostTotal {
     pub addr: IpAddr,
@@ -19,37 +16,29 @@ pub struct HostTotal {
     pub bytes: u64,
 }
 
-/// Aggregate flows by source IP and return the `n` heaviest talkers by bytes.
-///
-/// Ties are broken by packet count, then by address, so the ordering is stable
-/// across runs over the same data.
+/// Aggregate flows by source IP and return the `n` busiest hosts by byte count.
 pub fn top_talkers(flows: &[Flow], n: usize) -> Vec<HostTotal> {
     let mut by_host: HashMap<IpAddr, HostTotal> = HashMap::new();
-    for f in flows {
-        let entry = by_host.entry(f.src_ip()).or_insert(HostTotal {
-            addr: f.src_ip(),
+    for flow in flows {
+        let addr = flow.src.ip();
+        let entry = by_host.entry(addr).or_insert(HostTotal {
+            addr,
             packets: 0,
             bytes: 0,
         });
-        entry.packets += f.packets;
-        entry.bytes += f.bytes;
+        entry.packets += flow.packets;
+        entry.bytes += flow.bytes;
     }
-
     let mut totals: Vec<HostTotal> = by_host.into_values().collect();
-    totals.sort_by(|a, b| {
-        b.bytes
-            .cmp(&a.bytes)
-            .then_with(|| b.packets.cmp(&a.packets))
-            .then_with(|| a.addr.cmp(&b.addr))
-    });
+    totals.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     totals.truncate(n);
     totals
 }
 
-/// Borrow the `n` flows carrying the most bytes, heaviest first.
+/// Return references to the `n` flows carrying the most bytes, descending.
 pub fn top_flows_by_bytes(flows: &[Flow], n: usize) -> Vec<&Flow> {
     let mut refs: Vec<&Flow> = flows.iter().collect();
-    refs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.packets.cmp(&a.packets)));
+    refs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     refs.truncate(n);
     refs
 }

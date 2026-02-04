@@ -1,4 +1,9 @@
-use std::net::Ipv4Addr;
+mod analysis;
+mod cli;
+mod flow;
+mod output;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::time::Duration;
 
@@ -9,14 +14,21 @@ use aya::{
 };
 use aya_log::EbpfLogger;
 use clap::Parser;
-use flowscope_common::{FlowKey, FlowStats, PacketEvent};
+use flowscope_common::{FlowKey, FlowStats, PacketEvent, FAMILY_V4};
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
-mod analysis;
-mod cli;
-mod flow;
-mod output;
+use crate::cli::Args;
+use crate::flow::{monotonic_ns, FlowTable};
+
+/// Render a 16-byte address slot as a printable [`IpAddr`] given its family.
+fn fmt_addr(addr: &[u8; 16], family: u8) -> IpAddr {
+    if family == FAMILY_V4 {
+        IpAddr::V4(Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(*addr))
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -24,7 +36,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let args = cli::Args::parse();
+    let args = Args::parse();
 
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
@@ -47,10 +59,9 @@ async fn main() -> Result<()> {
 
     info!("attached XDP program to {}; press Ctrl-C to stop", args.iface);
 
-    let flows_map: AyaHashMap<_, FlowKey, FlowStats> =
+    let flows: AyaHashMap<_, FlowKey, FlowStats> =
         AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
-    let mut flow_table =
-        flow::FlowTable::new(flows_map, Duration::from_secs(args.idle_timeout));
+    let mut table = FlowTable::new(flows, Duration::from_secs(args.idle_timeout));
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
     let mut async_fd = AsyncFd::new(ring)?;
 
@@ -60,10 +71,13 @@ async fn main() -> Result<()> {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let _evicted = flow_table.evict_idle(flow::monotonic_ns())?;
-                let flows = flow_table.snapshot()?;
-                let talkers = analysis::top_talkers(&flows, args.top);
-                output::render(args.format, &flows, &talkers, events_seen);
+                let evicted = table.evict_idle(monotonic_ns())?;
+                if evicted > 0 {
+                    debug!("evicted {evicted} idle flow(s)");
+                }
+                let snapshot = table.snapshot()?;
+                let talkers = analysis::top_talkers(&snapshot, args.top);
+                output::render(args.format, &snapshot, &talkers, events_seen);
             }
             guard = async_fd.readable_mut() => {
                 let mut guard = guard?;
@@ -73,9 +87,9 @@ async fn main() -> Result<()> {
                     events_seen += 1;
                     debug!(
                         "pkt {}:{} -> {}:{} {}B proto={} flags={:#04x}",
-                        Ipv4Addr::from(u32::from_be(ev.src_addr)),
+                        fmt_addr(&ev.src_addr, ev.family),
                         u16::from_be(ev.src_port),
-                        Ipv4Addr::from(u32::from_be(ev.dst_addr)),
+                        fmt_addr(&ev.dst_addr, ev.family),
                         u16::from_be(ev.dst_port),
                         ev.len,
                         ev.protocol,
