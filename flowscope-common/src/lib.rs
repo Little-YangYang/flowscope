@@ -33,6 +33,12 @@ pub const TCP_ACK: u8 = 0x10;
 pub const FAMILY_V4: u8 = 4;
 pub const FAMILY_V6: u8 = 6;
 
+/// Maximum number of raw QNAME bytes copied off the wire into a [`DnsEvent`].
+///
+/// A power of two so the eBPF copy loop can mask its index with
+/// `i & (DNS_NAME_CAP - 1)` and stay verifier-friendly.
+pub const DNS_NAME_CAP: usize = 192;
+
 /// 5-tuple identifying a unidirectional flow, IPv4 or IPv6.
 ///
 /// Used directly as an eBPF hash-map key, so it must be `repr(C)` and free of
@@ -117,6 +123,27 @@ pub struct PacketEvent {
     pub _pad: [u8; 7],
 }
 
+/// A DNS question observed on UDP port 53, streamed over its own ring buffer.
+///
+/// `qname` holds the raw label-format bytes copied verbatim from the wire (up
+/// to [`DNS_NAME_CAP`]); user space decodes them into a dotted name. No `Debug`
+/// derive: the embedded array is wider than the 32-element auto-derive limit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DnsEvent {
+    pub timestamp_ns: u64,
+    pub src_addr: [u8; 16],
+    pub dst_addr: [u8; 16],
+    pub txn_id: u16,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub qname_len: u16,
+    pub family: u8,
+    pub is_response: u8,
+    pub _pad: [u8; 6],
+    pub qname: [u8; DNS_NAME_CAP],
+}
+
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowKey {}
 
@@ -125,3 +152,6 @@ unsafe impl aya::Pod for FlowStats {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PacketEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for DnsEvent {}

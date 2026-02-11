@@ -11,8 +11,8 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use flowscope_common::{
-    FlowKey, FlowStats, PacketEvent, FAMILY_V4, FAMILY_V6, MAX_PROTOS, PROTO_ICMP, PROTO_OTHER,
-    PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
+    DnsEvent, FlowKey, FlowStats, PacketEvent, DNS_NAME_CAP, FAMILY_V4, FAMILY_V6, MAX_PROTOS,
+    PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
 };
 use network_types::{
     eth::{EthHdr, EtherType},
@@ -34,6 +34,10 @@ static FLOWS: HashMap<FlowKey, FlowStats> = HashMap::with_max_entries(65536, 0);
 /// Per-packet metadata stream consumed asynchronously by user space.
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+
+/// DNS question stream for traffic on UDP port 53.
+#[map]
+static DNS_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
@@ -152,6 +156,12 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
                 src_port = (*udp).source;
                 dst_port = (*udp).dest;
             }
+            // DNS rides on UDP/53 in either direction; ports are network order.
+            let dns_port = 53u16.to_be();
+            if src_port == dns_port || dst_port == dns_port {
+                let dns_off = l4_off + UdpHdr::LEN;
+                let _ = capture_dns(ctx, dns_off, &src_addr, &dst_addr, src_port, dst_port, family);
+            }
         }
         _ => {}
     }
@@ -204,6 +214,85 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     Ok(xdp_action::XDP_PASS)
+}
+
+/// Parse a DNS message starting at `dns_off` and emit a [`DnsEvent`].
+///
+/// The fixed 12-byte DNS header gives us the transaction id, the QR bit, and
+/// the question count; the question section that follows starts with the QNAME
+/// in label format, which we copy verbatim (bounded) for user-space decoding.
+#[inline(always)]
+fn capture_dns(
+    ctx: &XdpContext,
+    dns_off: usize,
+    src_addr: &[u8; 16],
+    dst_addr: &[u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    family: u8,
+) -> Result<(), ()> {
+    // DNS header: id(2) flags(2) qdcount(2) ancount(2) nscount(2) arcount(2).
+    let id_ptr: *const u16 = ptr_at(ctx, dns_off)?;
+    let flags_ptr: *const u16 = ptr_at(ctx, dns_off + 2)?;
+    let txn_id = u16::from_be(unsafe { *id_ptr });
+    let flags = u16::from_be(unsafe { *flags_ptr });
+    let is_response = ((flags >> 15) & 1) as u8;
+
+    // QNAME begins right after the 12-byte header.
+    let qname_start = dns_off + 12;
+    let data_end = ctx.data_end();
+
+    let mut buf = [0u8; DNS_NAME_CAP];
+    let mut qname_len: u16 = 0;
+    let mut i: usize = 0;
+    while i < DNS_NAME_CAP {
+        let idx = i & (DNS_NAME_CAP - 1);
+        let p = ctx.data() + qname_start + idx;
+        if p + 1 > data_end {
+            break;
+        }
+        let b = unsafe { *(p as *const u8) };
+        buf[idx] = b;
+        qname_len = (idx + 1) as u16;
+        // A zero byte terminates the QNAME label sequence.
+        if b == 0 {
+            break;
+        }
+        i += 1;
+    }
+
+    // QTYPE/QCLASS sit two u16s past the (variable-length) QNAME. Best-effort:
+    // left at zero when the question is truncated beyond our capture window.
+    let mut qtype: u16 = 0;
+    let mut qclass: u16 = 0;
+    let qtype_off = qname_start + qname_len as usize;
+    if let Ok(t) = ptr_at::<u16>(ctx, qtype_off) {
+        qtype = u16::from_be(unsafe { *t });
+    }
+    if let Ok(c) = ptr_at::<u16>(ctx, qtype_off + 2) {
+        qclass = u16::from_be(unsafe { *c });
+    }
+
+    if let Some(mut entry) = DNS_EVENTS.reserve::<DnsEvent>(0) {
+        entry.write(DnsEvent {
+            timestamp_ns: unsafe { bpf_ktime_get_ns() },
+            src_addr: *src_addr,
+            dst_addr: *dst_addr,
+            txn_id,
+            qtype,
+            qclass,
+            qname_len,
+            family,
+            is_response,
+            _pad: [0; 6],
+            qname: buf,
+        });
+        entry.submit(0);
+    }
+
+    // Silence unused-arg warnings on builds where ports go unread.
+    let _ = (src_port, dst_port);
+    Ok(())
 }
 
 #[cfg(not(test))]
