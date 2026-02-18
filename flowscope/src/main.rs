@@ -1,5 +1,6 @@
 mod analysis;
 mod cli;
+mod dns;
 mod flow;
 mod output;
 
@@ -14,7 +15,7 @@ use aya::{
 };
 use aya_log::EbpfLogger;
 use clap::Parser;
-use flowscope_common::{FlowKey, FlowStats, PacketEvent, FAMILY_V4};
+use flowscope_common::{DnsEvent, FlowKey, FlowStats, PacketEvent, FAMILY_V4};
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, info, warn};
 
@@ -64,8 +65,11 @@ async fn main() -> Result<()> {
     let mut table = FlowTable::new(flows, Duration::from_secs(args.idle_timeout));
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
     let mut async_fd = AsyncFd::new(ring)?;
+    let dns_ring = RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS map missing")?)?;
+    let mut dns_fd = AsyncFd::new(dns_ring)?;
 
     let mut events_seen: u64 = 0;
+    let mut dns_queries: u64 = 0;
     let mut tick = tokio::time::interval(Duration::from_secs(args.interval));
 
     loop {
@@ -73,7 +77,7 @@ async fn main() -> Result<()> {
             _ = tick.tick() => {
                 let evicted = table.evict_idle(monotonic_ns())?;
                 if evicted > 0 {
-                    debug!("evicted {evicted} idle flow(s)");
+                    debug!("evicted {evicted} idle flow(s); {dns_queries} dns queries seen");
                 }
                 let snapshot = table.snapshot()?;
                 let talkers = analysis::top_talkers(&snapshot, args.top);
@@ -95,6 +99,21 @@ async fn main() -> Result<()> {
                         ev.protocol,
                         ev.tcp_flags,
                     );
+                }
+                guard.clear_ready();
+            }
+            guard = dns_fd.readable_mut() => {
+                let mut guard = guard?;
+                let ring = guard.get_inner_mut();
+                while let Some(item) = ring.next() {
+                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const DnsEvent) };
+                    dns_queries += 1;
+                    let name = dns::decode_qname(&ev.qname, ev.qname_len as usize);
+                    if ev.is_response == 0 {
+                        info!("dns query {name} type={}", ev.qtype);
+                    } else {
+                        debug!("dns response {name} type={} txn={:#06x}", ev.qtype, ev.txn_id);
+                    }
                 }
                 guard.clear_ready();
             }
