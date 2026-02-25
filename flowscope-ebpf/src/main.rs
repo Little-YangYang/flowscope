@@ -15,11 +15,20 @@ use flowscope_common::{
     PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
 };
 use network_types::{
-    eth::{EthHdr, EtherType},
+    eth::EthHdr,
     ip::{IpProto, Ipv4Hdr, Ipv6Hdr},
     tcp::TcpHdr,
     udp::UdpHdr,
 };
+
+/// Logical EtherType values, in host order, as they appear on the wire once
+/// byte-swapped. Read raw off the packet so VLAN handling does not depend on
+/// the `network_types::EtherType` enum representation.
+const ETH_P_IPV4: u16 = 0x0800;
+const ETH_P_IPV6: u16 = 0x86DD;
+const ETH_P_8021Q: u16 = 0x8100;
+/// Length of one 802.1Q tag inserted between the MAC addresses and ethertype.
+const VLAN_HDR_LEN: usize = 4;
 
 #[map]
 static PACKETS: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
@@ -59,6 +68,28 @@ fn bucket_for(proto: IpProto) -> u32 {
     }
 }
 
+/// Resolve the logical L3 ethertype and its byte offset, transparently
+/// skipping a single 802.1Q VLAN tag if one is present after the Ethernet
+/// header.
+///
+/// The ethertype field lives at offset 12 (`EthHdr::LEN - 2`) in network byte
+/// order; we read it raw rather than via the `EtherType` enum so the result is
+/// independent of that type's representation. Returns `(ethertype, l3_offset)`
+/// where `l3_offset` is where the IPv4/IPv6 header begins. Only one tag level
+/// is handled (no QinQ).
+#[inline(always)]
+fn resolve_l3(ctx: &XdpContext) -> Result<(u16, usize), ()> {
+    let outer_ptr: *const u16 = ptr_at(ctx, EthHdr::LEN - 2)?;
+    let outer = u16::from_be(unsafe { *outer_ptr });
+    if outer == ETH_P_8021Q {
+        // Inner ethertype follows the 4-byte tag, i.e. at EthHdr::LEN + 2.
+        let inner_ptr: *const u16 = ptr_at(ctx, EthHdr::LEN + 2)?;
+        let inner = u16::from_be(unsafe { *inner_ptr });
+        return Ok((inner, EthHdr::LEN + VLAN_HDR_LEN));
+    }
+    Ok((outer, EthHdr::LEN))
+}
+
 #[xdp]
 pub fn flowscope(ctx: XdpContext) -> u32 {
     match try_flowscope(&ctx) {
@@ -68,8 +99,7 @@ pub fn flowscope(ctx: XdpContext) -> u32 {
 }
 
 fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
-    let eth: *const EthHdr = ptr_at(ctx, 0)?;
-    let ether_type = unsafe { (*eth).ether_type };
+    let (ether_type, l3_off) = resolve_l3(ctx)?;
 
     // Address slots are always 16 bytes; IPv4 lives in the first four.
     let mut src_addr = [0u8; 16];
@@ -78,8 +108,8 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     let proto;
 
     match ether_type {
-        EtherType::Ipv4 => {
-            let ip: *const Ipv4Hdr = ptr_at(ctx, EthHdr::LEN)?;
+        ETH_P_IPV4 => {
+            let ip: *const Ipv4Hdr = ptr_at(ctx, l3_off)?;
             proto = unsafe { (*ip).proto };
             family = FAMILY_V4;
             let s = unsafe { (*ip).src_addr }.to_ne_bytes();
@@ -93,14 +123,14 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
             dst_addr[2] = d[2];
             dst_addr[3] = d[3];
         }
-        EtherType::Ipv6 => {
-            let ip: *const Ipv6Hdr = ptr_at(ctx, EthHdr::LEN)?;
+        ETH_P_IPV6 => {
+            let ip: *const Ipv6Hdr = ptr_at(ctx, l3_off)?;
             proto = unsafe { (*ip).next_hdr };
             family = FAMILY_V6;
             // Read the two 16-byte addresses straight off the wire to avoid the
             // `in6_addr` union; src sits 8 bytes into the v6 header, dst 24.
-            let s: *const [u8; 16] = ptr_at(ctx, EthHdr::LEN + 8)?;
-            let d: *const [u8; 16] = ptr_at(ctx, EthHdr::LEN + 24)?;
+            let s: *const [u8; 16] = ptr_at(ctx, l3_off + 8)?;
+            let d: *const [u8; 16] = ptr_at(ctx, l3_off + 24)?;
             src_addr = unsafe { *s };
             dst_addr = unsafe { *d };
         }
@@ -122,8 +152,9 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     }
 
     // IPv4 options / IPv6 extension headers are not parsed; assume the base
-    // header length computed above.
-    let l4_off = EthHdr::LEN + l3_len;
+    // header length computed above, anchored at the (possibly VLAN-shifted) L3
+    // offset.
+    let l4_off = l3_off + l3_len;
     let mut src_port = 0u16;
     let mut dst_port = 0u16;
     let mut tcp_flags = 0u8;
