@@ -1,11 +1,17 @@
 //! Command-line surface for the flowscope loader.
+//!
+//! Every field that can also live in the config file is `Option<_>` with no
+//! clap default, so [`crate::config::Settings::resolve`] can tell "the user
+//! asked for X" apart from "the user said nothing".
 
-use std::time::Duration;
+use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
+use serde::Deserialize;
 
 /// How the periodic flow report is rendered to stdout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Format {
     /// Aligned, human-readable columns.
     Table,
@@ -46,11 +52,8 @@ pub struct Args {
     /// Address (host:port) to expose Prometheus metrics on.
     #[arg(long)]
     pub metrics_addr: Option<String>,
-}
 
-impl Args {
-    /// The flow-report cadence as a [`Duration`], falling back to five seconds.
-    pub fn interval_duration(&self) -> Duration {
-        Duration::from_secs(self.interval.unwrap_or(5))
-    }
+    /// Path to a TOML configuration file.
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
 }

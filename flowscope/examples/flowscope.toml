@@ -1,0 +1,22 @@
+# Example flowscope configuration.
+#
+# Every key is optional. A value here is used unless overridden by the matching
+# command-line flag (CLI > file > built-in default).
+
+# Network interface to attach the XDP program to.
+iface = "eth0"
+
+# Seconds between periodic flow reports.
+interval = 5
+
+# Number of top talkers to include in each report.
+top = 10
+
+# Drop flows idle for longer than this many seconds.
+idle_timeout = 300
+
+# Report format: "table" or "json".
+format = "table"
+
+# Expose Prometheus metrics on this address (omit to disable).
+metrics_addr = "127.0.0.1:9100"

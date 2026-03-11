@@ -1,28 +1,27 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aya::maps::{HashMap as AyaHashMap, PerCpuArray, RingBuf};
 use aya::programs::{Xdp, XdpFlags};
 use aya_log::EbpfLogger;
 use clap::Parser;
-use flowscope_common::{
-    DnsEvent, FlowKey, FlowStats, PacketEvent, MAX_PROTOS, PROTO_NAMES,
-};
+use flowscope_common::{DnsEvent, FlowKey, FlowStats, PacketEvent, MAX_PROTOS, PROTO_NAMES};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 mod analysis;
 mod cli;
+mod config;
 mod dns;
 mod flow;
 mod metrics;
 mod output;
 
-use cli::{Args, Format};
+use cli::Args;
+use config::{Config, Settings};
 use flow::{monotonic_ns, FlowTable};
-use metrics::{MetricsSnapshot, MetricsBody};
+use metrics::{MetricsBody, MetricsSnapshot};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -31,13 +30,11 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let iface = args
-        .iface
-        .clone()
-        .unwrap_or_else(|| flowscope_common::DEFAULT_IFACE.to_string());
-    let top = args.top.unwrap_or(10);
-    let format = args.format.unwrap_or(Format::Table);
-    let idle_timeout = Duration::from_secs(args.idle_timeout.unwrap_or(300));
+    let config = match &args.config {
+        Some(path) => Some(Config::from_path(path)?),
+        None => None,
+    };
+    let settings = Settings::resolve(&args, config);
 
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
@@ -55,10 +52,13 @@ async fn main() -> Result<()> {
         .try_into()?;
     program.load()?;
     program
-        .attach(&iface, XdpFlags::default())
+        .attach(&settings.iface, XdpFlags::default())
         .context("failed to attach XDP (virtual ifaces may need XdpFlags::SKB_MODE)")?;
 
-    info!("attached XDP program to {iface}; press Ctrl-C to stop");
+    info!(
+        "attached XDP program to {}; press Ctrl-C to stop",
+        settings.iface
+    );
 
     let packets: PerCpuArray<_, u64> =
         PerCpuArray::try_from(ebpf.take_map("PACKETS").context("PACKETS map missing")?)?;
@@ -67,17 +67,17 @@ async fn main() -> Result<()> {
 
     let flow_map: AyaHashMap<_, FlowKey, FlowStats> =
         AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
-    let mut flows = FlowTable::new(flow_map, idle_timeout);
+    let mut flows = FlowTable::new(flow_map, settings.idle_timeout);
 
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
     let mut async_fd = AsyncFd::new(ring)?;
 
-    let dns_ring = RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS map missing")?)?;
+    let dns_ring =
+        RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS map missing")?)?;
     let mut dns_fd = AsyncFd::new(dns_ring)?;
 
-    // Optional Prometheus exporter, sharing a body the main loop refreshes.
     let metrics_body: MetricsBody = Arc::new(Mutex::new(String::new()));
-    if let Some(addr) = args.metrics_addr.clone() {
+    if let Some(addr) = settings.metrics_addr.clone() {
         info!("serving Prometheus metrics on http://{addr}/metrics");
         let body = Arc::clone(&metrics_body);
         tokio::spawn(async move {
@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
 
     let mut events_seen: u64 = 0;
     let mut dns_seen: u64 = 0;
-    let mut tick = tokio::time::interval(args.interval_duration());
+    let mut tick = tokio::time::interval(settings.interval);
 
     loop {
         tokio::select! {
@@ -101,8 +101,8 @@ async fn main() -> Result<()> {
                     }
                 }
                 let snapshot = flows.snapshot()?;
-                let talkers = analysis::top_talkers(&snapshot, top);
-                output::render(format, &snapshot, &talkers, events_seen);
+                let talkers = analysis::top_talkers(&snapshot, settings.top);
+                output::render(settings.format, &snapshot, &talkers, events_seen);
 
                 let metrics_snapshot = MetricsSnapshot {
                     packets: sum_per_proto(&packets),
@@ -152,9 +152,7 @@ unsafe fn core_read<T: Copy>(item: &[u8]) -> T {
 }
 
 /// Sum a per-CPU `u64` array map across all CPUs into a per-protocol array.
-fn sum_per_proto(
-    map: &PerCpuArray<aya::maps::MapData, u64>,
-) -> [u64; PROTO_NAMES.len()] {
+fn sum_per_proto(map: &PerCpuArray<aya::maps::MapData, u64>) -> [u64; PROTO_NAMES.len()] {
     let mut totals = [0u64; PROTO_NAMES.len()];
     for (i, total) in totals.iter_mut().enumerate().take(MAX_PROTOS as usize) {
         if let Ok(values) = map.get(&(i as u32), 0) {
