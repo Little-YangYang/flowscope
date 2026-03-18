@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use aya::maps::{HashMap as AyaHashMap, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap as AyaHashMap, PerCpuArray, RingBuf};
 use aya::programs::{Xdp, XdpFlags};
 use aya_log::EbpfLogger;
 use clap::Parser;
-use flowscope_common::{DnsEvent, FlowKey, FlowStats, PacketEvent, MAX_PROTOS, PROTO_NAMES};
+use flowscope_common::{
+    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, CAP_SNAPLEN, MAX_PROTOS, PROTO_NAMES,
+};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -17,11 +19,13 @@ mod dns;
 mod flow;
 mod metrics;
 mod output;
+mod pcap;
 
 use cli::Args;
 use config::{Config, Settings};
 use flow::{monotonic_ns, FlowTable};
 use metrics::{MetricsBody, MetricsSnapshot};
+use pcap::PcapWriter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -60,6 +64,15 @@ async fn main() -> Result<()> {
         settings.iface
     );
 
+    // Push runtime config into the kernel: capture_enabled, sample_modulo,
+    // dns_enabled. DNS summaries are always on; capture follows --pcap.
+    let mut cfg: Array<_, u32> =
+        Array::try_from(ebpf.take_map("CONFIG").context("CONFIG map missing")?)?;
+    let capture_enabled = settings.pcap.is_some() as u32;
+    cfg.set(0, capture_enabled, 0)?;
+    cfg.set(1, settings.sample.max(1) as u32, 0)?;
+    cfg.set(2, 1u32, 0)?;
+
     let packets: PerCpuArray<_, u64> =
         PerCpuArray::try_from(ebpf.take_map("PACKETS").context("PACKETS map missing")?)?;
     let bytes: PerCpuArray<_, u64> =
@@ -75,6 +88,20 @@ async fn main() -> Result<()> {
     let dns_ring =
         RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS map missing")?)?;
     let mut dns_fd = AsyncFd::new(dns_ring)?;
+
+    let capture_ring =
+        RingBuf::try_from(ebpf.take_map("CAPTURE").context("CAPTURE map missing")?)?;
+    let mut capture_fd = AsyncFd::new(capture_ring)?;
+
+    let mut pcap_writer = match &settings.pcap {
+        Some(path) => {
+            let writer = PcapWriter::create(path, CAP_SNAPLEN as u32)
+                .with_context(|| format!("failed to create pcap file {}", path.display()))?;
+            info!("writing sampled frames to {}", path.display());
+            Some(writer)
+        }
+        None => None,
+    };
 
     let metrics_body: MetricsBody = Arc::new(Mutex::new(String::new()));
     if let Some(addr) = settings.metrics_addr.clone() {
@@ -113,6 +140,10 @@ async fn main() -> Result<()> {
                 };
                 let rendered = metrics::render_prometheus(&metrics_snapshot);
                 *metrics_body.lock().await = rendered;
+
+                if let Some(w) = pcap_writer.as_mut() {
+                    let _ = w.flush();
+                }
             }
             guard = async_fd.readable_mut() => {
                 let mut guard = guard?;
@@ -138,6 +169,20 @@ async fn main() -> Result<()> {
                         "dns {} txn={:#06x} qtype={} resp={} {}",
                         name, ev.txn_id, ev.qtype, ev.is_response, ev.family
                     );
+                }
+                guard.clear_ready();
+            }
+            guard = capture_fd.readable_mut() => {
+                let mut guard = guard?;
+                let ring = guard.get_inner_mut();
+                while let Some(item) = ring.next() {
+                    let ev = unsafe { core_read::<CaptureEvent>(&item) };
+                    if let Some(w) = pcap_writer.as_mut() {
+                        let cap = (ev.cap_len as usize).min(CAP_SNAPLEN);
+                        if let Err(e) = w.write(ev.timestamp_ns, ev.orig_len as u32, &ev.data[..cap]) {
+                            warn!("pcap write failed: {e}");
+                        }
+                    }
                 }
                 guard.clear_ready();
             }

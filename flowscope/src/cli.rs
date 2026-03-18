@@ -53,6 +53,14 @@ pub struct Args {
     #[arg(long)]
     pub metrics_addr: Option<String>,
 
+    /// Write sampled frames to this pcap file.
+    #[arg(long)]
+    pub pcap: Option<PathBuf>,
+
+    /// Capture one frame out of every `sample` packets (per CPU).
+    #[arg(long, default_value_t = 100)]
+    pub sample: u64,
+
     /// Path to a TOML configuration file.
     #[arg(short, long)]
     pub config: Option<PathBuf>,

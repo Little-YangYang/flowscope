@@ -5,7 +5,7 @@
 //! is the fully-resolved view the program actually runs against, computed with
 //! the precedence **CLI flag > config file > built-in default**.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -23,6 +23,8 @@ pub struct Config {
     pub idle_timeout: Option<u64>,
     pub format: Option<Format>,
     pub metrics_addr: Option<String>,
+    pub pcap: Option<PathBuf>,
+    pub sample: Option<u64>,
 }
 
 impl Config {
@@ -45,6 +47,8 @@ pub struct Settings {
     pub idle_timeout: Duration,
     pub format: Format,
     pub metrics_addr: Option<String>,
+    pub pcap: Option<PathBuf>,
+    pub sample: u64,
 }
 
 impl Settings {
@@ -63,6 +67,14 @@ impl Settings {
         let idle_timeout = args.idle_timeout.or(config.idle_timeout).unwrap_or(300);
         let format = args.format.or(config.format).unwrap_or_default();
         let metrics_addr = args.metrics_addr.clone().or(config.metrics_addr);
+        let pcap = args.pcap.clone().or(config.pcap);
+        // `sample` has a clap default; the config value only applies when the
+        // flag was left at that default.
+        let sample = if args.sample != 100 {
+            args.sample
+        } else {
+            config.sample.unwrap_or(100)
+        };
 
         Settings {
             iface,
@@ -71,6 +83,8 @@ impl Settings {
             idle_timeout: Duration::from_secs(idle_timeout),
             format,
             metrics_addr,
+            pcap,
+            sample,
         }
     }
 }

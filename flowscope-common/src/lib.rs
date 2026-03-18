@@ -28,24 +28,24 @@ pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
-/// Address-family tag stored alongside the 16-byte address slots, so the same
-/// key/event layout can carry IPv4 and IPv6 flows.
+/// Address family discriminant used by [`FlowKey`], [`PacketEvent`] and
+/// [`DnsEvent`].
 pub const FAMILY_V4: u8 = 4;
 pub const FAMILY_V6: u8 = 6;
 
-/// Maximum number of raw QNAME bytes copied off the wire into a [`DnsEvent`].
-///
-/// A power of two so the eBPF copy loop can mask its index with
-/// `i & (DNS_NAME_CAP - 1)` and stay verifier-friendly.
+/// Maximum number of raw DNS question bytes copied into a [`DnsEvent`].
 pub const DNS_NAME_CAP: usize = 192;
 
-/// 5-tuple identifying a unidirectional flow, IPv4 or IPv6.
+/// Maximum number of frame bytes copied into a [`CaptureEvent`].
+pub const CAP_SNAPLEN: usize = 256;
+
+/// 5-tuple identifying a unidirectional flow.
 ///
 /// Used directly as an eBPF hash-map key, so it must be `repr(C)` and free of
-/// implicit padding the verifier could leave uninitialised. Addresses are 16
-/// bytes wide; an IPv4 address occupies the first four bytes with the rest
-/// zeroed and `family` set to [`FAMILY_V4`]. Addresses and ports are stored in
-/// network byte order; user space converts on display.
+/// implicit padding the verifier could leave uninitialised. Addresses and
+/// ports are stored in network byte order; user space converts on display.
+/// For IPv4 the four octets occupy the first four bytes of `src_addr`/
+/// `dst_addr` and the remainder is zero; for IPv6 all sixteen bytes are used.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct FlowKey {
@@ -106,8 +106,7 @@ impl FlowStats {
 }
 
 /// A single packet's metadata, streamed from the kernel to user space through
-/// a ring buffer. Carries a 16-byte address pair plus a `family` tag so IPv4
-/// and IPv6 packets share one fixed 56-byte layout.
+/// a ring buffer. 56 bytes, 8-byte aligned, no implicit padding.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PacketEvent {
@@ -123,11 +122,11 @@ pub struct PacketEvent {
     pub _pad: [u8; 7],
 }
 
-/// A DNS question observed on UDP port 53, streamed over its own ring buffer.
+/// A DNS question/answer summary, streamed over a dedicated ring buffer.
 ///
-/// `qname` holds the raw label-format bytes copied verbatim from the wire (up
-/// to [`DNS_NAME_CAP`]); user space decodes them into a dotted name. No `Debug`
-/// derive: the embedded array is wider than the 32-element auto-derive limit.
+/// `qname` holds the raw DNS label-format bytes copied straight off the wire;
+/// user space decodes them with [`crate`]-external helpers. No `Debug` derive
+/// because the embedded array exceeds the 32-element derive limit.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DnsEvent {
@@ -144,6 +143,22 @@ pub struct DnsEvent {
     pub qname: [u8; DNS_NAME_CAP],
 }
 
+/// A sampled raw frame, streamed over the capture ring buffer for pcap export.
+///
+/// `data` holds up to [`CAP_SNAPLEN`] bytes of the captured Ethernet frame;
+/// `orig_len` is the true on-wire length, `cap_len` the number of bytes
+/// actually copied. No `Debug` derive because the embedded array exceeds the
+/// 32-element derive limit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CaptureEvent {
+    pub timestamp_ns: u64,
+    pub orig_len: u16,
+    pub cap_len: u16,
+    pub _pad: [u8; 4],
+    pub data: [u8; CAP_SNAPLEN],
+}
+
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowKey {}
 
@@ -155,3 +170,6 @@ unsafe impl aya::Pod for PacketEvent {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for DnsEvent {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for CaptureEvent {}
