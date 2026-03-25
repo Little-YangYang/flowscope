@@ -11,9 +11,9 @@ use aya_ebpf::{
     programs::XdpContext,
 };
 use flowscope_common::{
-    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, CAP_SNAPLEN, DNS_NAME_CAP, FAMILY_V4,
-    FAMILY_V6, MAX_PROTOS, PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH,
-    TCP_RST, TCP_SYN,
+    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, ProtoCounter, CAP_SNAPLEN,
+    DNS_NAME_CAP, FAMILY_V4, FAMILY_V6, MAX_PROTOS, PROTO_ICMP, PROTO_OTHER, PROTO_TCP, PROTO_UDP,
+    TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN,
 };
 use network_types::{
     eth::{EthHdr, EtherType},
@@ -22,11 +22,9 @@ use network_types::{
     udp::UdpHdr,
 };
 
+/// Combined per-protocol packet/byte counters; one lookup updates both.
 #[map]
-static PACKETS: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
-
-#[map]
-static BYTES: PerCpuArray<u64> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
+static PROTO_STATS: PerCpuArray<ProtoCounter> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
 
 /// Per-flow statistics keyed by the 5-tuple.
 #[map]
@@ -127,11 +125,12 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     };
 
     let len = (ctx.data_end() - ctx.data()) as u64;
-    if let Some(p) = PACKETS.get_ptr_mut(bucket) {
-        unsafe { *p += 1 };
-    }
-    if let Some(b) = BYTES.get_ptr_mut(bucket) {
-        unsafe { *b += len };
+    // Single combined lookup updates both counters.
+    if let Some(c) = PROTO_STATS.get_ptr_mut(bucket) {
+        unsafe {
+            (*c).packets += 1;
+            (*c).bytes += len;
+        }
     }
 
     let mut src_port = 0u16;

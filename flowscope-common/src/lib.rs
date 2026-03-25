@@ -105,6 +105,16 @@ impl FlowStats {
     }
 }
 
+/// Combined packet/byte counter for one protocol bucket. Replacing the two
+/// separate `PACKETS`/`BYTES` maps with one `PerCpuArray<ProtoCounter>` lets
+/// the data path do a single map lookup per packet instead of two.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProtoCounter {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
 /// A single packet's metadata, streamed from the kernel to user space through
 /// a ring buffer. 56 bytes, 8-byte aligned, no implicit padding.
 #[repr(C)]
@@ -164,6 +174,9 @@ unsafe impl aya::Pod for FlowKey {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for FlowStats {}
+
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for ProtoCounter {}
 
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for PacketEvent {}

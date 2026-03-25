@@ -6,7 +6,8 @@ use aya::programs::{Xdp, XdpFlags};
 use aya_log::EbpfLogger;
 use clap::Parser;
 use flowscope_common::{
-    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, CAP_SNAPLEN, MAX_PROTOS, PROTO_NAMES,
+    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, ProtoCounter, CAP_SNAPLEN, MAX_PROTOS,
+    PROTO_NAMES,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
@@ -73,10 +74,8 @@ async fn main() -> Result<()> {
     cfg.set(1, settings.sample.max(1) as u32, 0)?;
     cfg.set(2, 1u32, 0)?;
 
-    let packets: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(ebpf.take_map("PACKETS").context("PACKETS map missing")?)?;
-    let bytes: PerCpuArray<_, u64> =
-        PerCpuArray::try_from(ebpf.take_map("BYTES").context("BYTES map missing")?)?;
+    let proto_stats: PerCpuArray<_, ProtoCounter> =
+        PerCpuArray::try_from(ebpf.take_map("PROTO_STATS").context("PROTO_STATS map missing")?)?;
 
     let flow_map: AyaHashMap<_, FlowKey, FlowStats> =
         AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
@@ -131,9 +130,10 @@ async fn main() -> Result<()> {
                 let talkers = analysis::top_talkers(&snapshot, settings.top);
                 output::render(settings.format, &snapshot, &talkers, events_seen);
 
+                let (packets, bytes) = sum_proto_stats(&proto_stats);
                 let metrics_snapshot = MetricsSnapshot {
-                    packets: sum_per_proto(&packets),
-                    bytes: sum_per_proto(&bytes),
+                    packets,
+                    bytes,
                     flows: snapshot.len() as u64,
                     packet_events: events_seen,
                     dns_queries: dns_seen,
@@ -196,13 +196,20 @@ unsafe fn core_read<T: Copy>(item: &[u8]) -> T {
     std::ptr::read_unaligned(item.as_ptr() as *const T)
 }
 
-/// Sum a per-CPU `u64` array map across all CPUs into a per-protocol array.
-fn sum_per_proto(map: &PerCpuArray<aya::maps::MapData, u64>) -> [u64; PROTO_NAMES.len()] {
-    let mut totals = [0u64; PROTO_NAMES.len()];
-    for (i, total) in totals.iter_mut().enumerate().take(MAX_PROTOS as usize) {
+/// Sum the combined per-CPU [`ProtoCounter`] map into per-protocol packet and
+/// byte arrays.
+fn sum_proto_stats(
+    map: &PerCpuArray<aya::maps::MapData, ProtoCounter>,
+) -> ([u64; PROTO_NAMES.len()], [u64; PROTO_NAMES.len()]) {
+    let mut packets = [0u64; PROTO_NAMES.len()];
+    let mut bytes = [0u64; PROTO_NAMES.len()];
+    for i in 0..(MAX_PROTOS as usize).min(PROTO_NAMES.len()) {
         if let Ok(values) = map.get(&(i as u32), 0) {
-            *total = values.iter().copied().sum();
+            for c in values.iter() {
+                packets[i] += c.packets;
+                bytes[i] += c.bytes;
+            }
         }
     }
-    totals
+    (packets, bytes)
 }
