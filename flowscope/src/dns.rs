@@ -1,86 +1,123 @@
-//! Decoding of raw DNS QNAME label bytes captured by the eBPF program.
+//! Decoding of DNS names from their on-the-wire label format.
 //!
-//! The wire format is a sequence of length-prefixed labels terminated by a
-//! zero byte: `[len][label bytes][len][label bytes]...[0]`. We join the labels
-//! with `.` and stop at the terminator, the end of the captured slice, or the
-//! first length byte that would overrun what we hold.
+//! The eBPF side copies the raw query section verbatim into [`DnsEvent::qname`]
+//! without interpreting it; all parsing happens here in user space where we are
+//! free of the verifier's bounded-loop constraints.
 
-/// Decode up to `len` bytes of `bytes` (DNS label format) into a dotted name.
+/// Decode a DNS name in label wire format into a dotted string.
 ///
-/// Compression pointers (high two bits of a length byte set) are not followed;
-/// we stop gracefully if we encounter one, returning whatever was decoded so
-/// far. An empty or root-only name decodes to `"."`.
+/// The wire format is a sequence of length-prefixed labels terminated by a zero
+/// length octet: `[3]www[7]example[3]com[0]`. Decoding stops at the terminating
+/// zero, when `len` bytes have been consumed, or if a label would run past the
+/// available bytes (a truncated capture). Compression pointers (`0xc0` prefix)
+/// are not followed — the kernel copies a single contiguous run of bytes, so
+/// there is nothing to point at — and are treated as a stop condition.
 pub fn decode_qname(bytes: &[u8], len: usize) -> String {
     let end = len.min(bytes.len());
     let mut out = String::new();
-    let mut i = 0usize;
+    let mut pos = 0usize;
 
-    while i < end {
-        let label_len = bytes[i] as usize;
-        if label_len == 0 {
+    while pos < end {
+        let label_len = bytes[pos] as usize;
+        // Zero length terminates the name; a compression pointer (top two bits
+        // set) cannot be resolved from a flat copy, so we stop there too.
+        if label_len == 0 || label_len & 0xc0 != 0 {
             break;
         }
-        // 0xC0 marks a compression pointer; we do not resolve those here.
-        if label_len & 0xC0 != 0 {
-            break;
-        }
-        i += 1;
-        if i + label_len > end {
+        pos += 1;
+        // A label that runs past the captured bytes means the name was
+        // truncated on the wire or in the snap window: emit what we have.
+        if pos + label_len > end {
             break;
         }
         if !out.is_empty() {
             out.push('.');
         }
-        for &b in &bytes[i..i + label_len] {
-            // Render printable ASCII verbatim, escape anything else.
-            if b.is_ascii_graphic() || b == b'-' || b == b'_' {
+        for &b in &bytes[pos..pos + label_len] {
+            // Printable ASCII passes through; anything else is escaped so the
+            // output stays loggable.
+            if b.is_ascii_graphic() {
                 out.push(b as char);
             } else {
                 out.push('?');
             }
         }
-        i += label_len;
+        pos += label_len;
     }
 
-    if out.is_empty() {
-        out.push('.');
-    }
     out
+}
+
+/// Numeric DNS record type to a short mnemonic, falling back to the raw number.
+pub fn qtype_name(qtype: u16) -> String {
+    match qtype {
+        1 => "A".to_string(),
+        2 => "NS".to_string(),
+        5 => "CNAME".to_string(),
+        6 => "SOA".to_string(),
+        12 => "PTR".to_string(),
+        15 => "MX".to_string(),
+        16 => "TXT".to_string(),
+        28 => "AAAA".to_string(),
+        33 => "SRV".to_string(),
+        255 => "ANY".to_string(),
+        other => other.to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `[3]www[7]example[3]com[0]` decodes to the dotted name.
     #[test]
     fn decodes_simple_name() {
-        // 3"www"7"example"3"com"0
-        let wire = b"\x03www\x07example\x03com\x00";
-        assert_eq!(decode_qname(wire, wire.len()), "www.example.com");
+        let buf = b"\x03www\x07example\x03com\x00";
+        assert_eq!(decode_qname(buf, buf.len()), "www.example.com");
+    }
+
+    /// A single-label name has no separators.
+    #[test]
+    fn decodes_single_label() {
+        let buf = b"\x09localhost\x00";
+        assert_eq!(decode_qname(buf, buf.len()), "localhost");
+    }
+
+    /// An empty / root name decodes to the empty string.
+    #[test]
+    fn decodes_root_as_empty() {
+        let buf = b"\x00";
+        assert_eq!(decode_qname(buf, buf.len()), "");
+    }
+
+    /// A label whose length runs past the captured bytes stops cleanly with the
+    /// labels decoded so far rather than reading out of bounds.
+    #[test]
+    fn stops_on_truncated_label() {
+        // Declares a 7-byte label but only 3 bytes follow.
+        let buf = b"\x03www\x07exa";
+        assert_eq!(decode_qname(buf, buf.len()), "www");
+    }
+
+    /// `len` shorter than the buffer caps how much is read.
+    #[test]
+    fn respects_len_argument() {
+        let buf = b"\x03www\x07example\x03com\x00";
+        // Only the first label is within the first 4 bytes.
+        assert_eq!(decode_qname(buf, 4), "www");
+    }
+
+    /// A compression pointer is treated as a stop condition.
+    #[test]
+    fn stops_on_compression_pointer() {
+        let buf = b"\x03www\xc0\x0c";
+        assert_eq!(decode_qname(buf, buf.len()), "www");
     }
 
     #[test]
-    fn stops_at_terminator() {
-        let wire = b"\x02hi\x00garbage";
-        assert_eq!(decode_qname(wire, wire.len()), "hi");
-    }
-
-    #[test]
-    fn handles_root() {
-        let wire = b"\x00";
-        assert_eq!(decode_qname(wire, wire.len()), ".");
-    }
-
-    #[test]
-    fn bounded_by_len() {
-        let wire = b"\x05short";
-        // Claim only 3 bytes are valid; the label would overrun, so nothing.
-        assert_eq!(decode_qname(wire, 3), ".");
-    }
-
-    #[test]
-    fn ignores_compression_pointer() {
-        let wire = b"\x03abc\xc0\x0c";
-        assert_eq!(decode_qname(wire, wire.len()), "abc");
+    fn maps_known_qtypes() {
+        assert_eq!(qtype_name(1), "A");
+        assert_eq!(qtype_name(28), "AAAA");
+        assert_eq!(qtype_name(4242), "4242");
     }
 }
