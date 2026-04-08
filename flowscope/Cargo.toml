@@ -4,19 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "flowscope"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flowscope"
+path = "src/main.rs"
+
 [dependencies]
 flowscope-common = { workspace = true, features = ["user"] }
 aya = { workspace = true }
 aya-log = { workspace = true }
 anyhow = { workspace = true }
-clap = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-toml = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 libc = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
 
 [build-dependencies]
 aya-build = { workspace = true }

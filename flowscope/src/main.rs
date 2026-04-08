@@ -1,32 +1,26 @@
+use std::net::IpAddr;
+use std::ptr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use aya::maps::{Array, HashMap as AyaHashMap, PerCpuArray, RingBuf};
-use aya::programs::{Xdp, XdpFlags};
+use aya::{
+    maps::{Array, HashMap as AyaHashMap, RingBuf},
+    programs::{Xdp, XdpFlags},
+};
 use aya_log::EbpfLogger;
 use clap::Parser;
+use flowscope::cli::Args;
+use flowscope::config::Settings;
+use flowscope::flow::{monotonic_ns, FlowTable};
+use flowscope::pcap::PcapWriter;
+use flowscope::{analysis, dns, metrics, output};
 use flowscope_common::{
-    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, ProtoCounter, CAP_SNAPLEN, MAX_PROTOS,
-    PROTO_NAMES,
+    CaptureEvent, DnsEvent, PacketEvent, DNS_NAME_CAP, FAMILY_V4, PROTO_NAMES,
 };
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-
-mod analysis;
-mod cli;
-mod config;
-mod dns;
-mod flow;
-mod metrics;
-mod output;
-mod pcap;
-
-use cli::Args;
-use config::{Config, Settings};
-use flow::{monotonic_ns, FlowTable};
-use metrics::{MetricsBody, MetricsSnapshot};
-use pcap::PcapWriter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -35,11 +29,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let config = match &args.config {
-        Some(path) => Some(Config::from_path(path)?),
-        None => None,
-    };
-    let settings = Settings::resolve(&args, config);
+    let settings = Settings::resolve(args)?;
 
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
@@ -49,6 +39,15 @@ async fn main() -> Result<()> {
 
     if let Err(e) = EbpfLogger::init(&mut ebpf) {
         warn!("failed to initialise eBPF logger: {e}");
+    }
+
+    // Push runtime configuration into the CONFIG array the eBPF program reads.
+    {
+        let mut config: Array<_, u32> =
+            Array::try_from(ebpf.map_mut("CONFIG").context("CONFIG map missing")?)?;
+        config.set(0, settings.capture_enabled as u32, 0)?;
+        config.set(1, settings.sample_modulo, 0)?;
+        config.set(2, settings.dns_enabled as u32, 0)?;
     }
 
     let program: &mut Xdp = ebpf
@@ -65,47 +64,27 @@ async fn main() -> Result<()> {
         settings.iface
     );
 
-    // Push runtime config into the kernel: capture_enabled, sample_modulo,
-    // dns_enabled. DNS summaries are always on; capture follows --pcap.
-    let mut cfg: Array<_, u32> =
-        Array::try_from(ebpf.take_map("CONFIG").context("CONFIG map missing")?)?;
-    let capture_enabled = settings.pcap.is_some() as u32;
-    cfg.set(0, capture_enabled, 0)?;
-    cfg.set(1, settings.sample.max(1) as u32, 0)?;
-    cfg.set(2, 1u32, 0)?;
-
-    let proto_stats: PerCpuArray<_, ProtoCounter> =
-        PerCpuArray::try_from(ebpf.take_map("PROTO_STATS").context("PROTO_STATS map missing")?)?;
-
-    let flow_map: AyaHashMap<_, FlowKey, FlowStats> =
-        AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
-    let mut flows = FlowTable::new(flow_map, settings.idle_timeout);
-
+    let mut flow_table = FlowTable::new(
+        AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?,
+        settings.idle_timeout,
+    );
     let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
-    let mut async_fd = AsyncFd::new(ring)?;
-
-    let dns_ring =
-        RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS map missing")?)?;
+    let mut events_fd = AsyncFd::new(ring)?;
+    let dns_ring = RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS missing")?)?;
     let mut dns_fd = AsyncFd::new(dns_ring)?;
-
     let capture_ring =
         RingBuf::try_from(ebpf.take_map("CAPTURE").context("CAPTURE map missing")?)?;
     let mut capture_fd = AsyncFd::new(capture_ring)?;
 
-    let mut pcap_writer = match &settings.pcap {
-        Some(path) => {
-            let writer = PcapWriter::create(path, CAP_SNAPLEN as u32)
-                .with_context(|| format!("failed to create pcap file {}", path.display()))?;
-            info!("writing sampled frames to {}", path.display());
-            Some(writer)
-        }
+    let mut pcap = match &settings.pcap_path {
+        Some(path) => Some(PcapWriter::create(path)?),
         None => None,
     };
 
-    let metrics_body: MetricsBody = Arc::new(Mutex::new(String::new()));
-    if let Some(addr) = settings.metrics_addr.clone() {
-        info!("serving Prometheus metrics on http://{addr}/metrics");
-        let body = Arc::clone(&metrics_body);
+    // Shared Prometheus body, refreshed each tick and served by the metrics task.
+    let metrics_body = Arc::new(Mutex::new(String::new()));
+    if let Some(addr) = settings.metrics_addr {
+        let body = metrics_body.clone();
         tokio::spawn(async move {
             if let Err(e) = metrics::serve(addr, body).await {
                 warn!("metrics server stopped: {e}");
@@ -114,47 +93,29 @@ async fn main() -> Result<()> {
     }
 
     let mut events_seen: u64 = 0;
-    let mut dns_seen: u64 = 0;
-    let mut tick = tokio::time::interval(settings.interval);
+    let mut dns_queries: u64 = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
 
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let now = monotonic_ns();
-                if let Ok(removed) = flows.evict_idle(now) {
-                    if removed > 0 {
-                        debug!("evicted {removed} idle flows");
-                    }
+                let flows = flow_table.snapshot()?;
+                let talkers = analysis::top_talkers(&flows, settings.top_n);
+                output::render(settings.format, &flows, &talkers, events_seen);
+                let evicted = flow_table.evict_idle(monotonic_ns())?;
+                if evicted > 0 {
+                    debug!("evicted {evicted} idle flows");
                 }
-                let snapshot = flows.snapshot()?;
-                let talkers = analysis::top_talkers(&snapshot, settings.top);
-                output::render(settings.format, &snapshot, &talkers, events_seen);
-
-                let (packets, bytes) = sum_proto_stats(&proto_stats);
-                let metrics_snapshot = MetricsSnapshot {
-                    packets,
-                    bytes,
-                    flows: snapshot.len() as u64,
-                    packet_events: events_seen,
-                    dns_queries: dns_seen,
-                };
-                let rendered = metrics::render_prometheus(&metrics_snapshot);
-                *metrics_body.lock().await = rendered;
-
-                if let Some(w) = pcap_writer.as_mut() {
-                    let _ = w.flush();
-                }
+                let mut body = metrics_body.lock().await;
+                *body = metrics::render_prometheus(&flows, events_seen, dns_queries);
             }
-            guard = async_fd.readable_mut() => {
+            guard = events_fd.readable_mut() => {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
-                    let ev = unsafe { core_read::<PacketEvent>(&item) };
+                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const PacketEvent) };
                     events_seen += 1;
-                    debug!(
-                        "pkt proto={} {}B flags={:#04x} fam={}",
-                        ev.protocol, ev.len, ev.tcp_flags, ev.family
-                    );
+                    log_packet(&ev);
                 }
                 guard.clear_ready();
             }
@@ -162,12 +123,16 @@ async fn main() -> Result<()> {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
-                    let ev = unsafe { core_read::<DnsEvent>(&item) };
-                    dns_seen += 1;
-                    let name = dns::decode_qname(&ev.qname, ev.qname_len as usize);
+                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const DnsEvent) };
+                    dns_queries += 1;
+                    let qname_len = (ev.qname_len as usize).min(DNS_NAME_CAP);
+                    let name = dns::decode_qname(&ev.qname, qname_len);
                     debug!(
-                        "dns {} txn={:#06x} qtype={} resp={} {}",
-                        name, ev.txn_id, ev.qtype, ev.is_response, ev.family
+                        "dns {} {} {} txn={:#06x}",
+                        if ev.is_response != 0 { "resp" } else { "query" },
+                        dns::qtype_name(ev.qtype),
+                        name,
+                        ev.txn_id
                     );
                 }
                 guard.clear_ready();
@@ -176,12 +141,10 @@ async fn main() -> Result<()> {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
-                    let ev = unsafe { core_read::<CaptureEvent>(&item) };
-                    if let Some(w) = pcap_writer.as_mut() {
-                        let cap = (ev.cap_len as usize).min(CAP_SNAPLEN);
-                        if let Err(e) = w.write(ev.timestamp_ns, ev.orig_len as u32, &ev.data[..cap]) {
-                            warn!("pcap write failed: {e}");
-                        }
+                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const CaptureEvent) };
+                    if let Some(writer) = pcap.as_mut() {
+                        let cap = (ev.cap_len as usize).min(ev.data.len());
+                        writer.write(ev.timestamp_ns, ev.orig_len as u32, &ev.data[..cap])?;
                     }
                 }
                 guard.clear_ready();
@@ -190,26 +153,24 @@ async fn main() -> Result<()> {
     }
 }
 
-/// Read a `Copy` event out of a ring-buffer slice without alignment
-/// assumptions.
-unsafe fn core_read<T: Copy>(item: &[u8]) -> T {
-    std::ptr::read_unaligned(item.as_ptr() as *const T)
-}
-
-/// Sum the combined per-CPU [`ProtoCounter`] map into per-protocol packet and
-/// byte arrays.
-fn sum_proto_stats(
-    map: &PerCpuArray<aya::maps::MapData, ProtoCounter>,
-) -> ([u64; PROTO_NAMES.len()], [u64; PROTO_NAMES.len()]) {
-    let mut packets = [0u64; PROTO_NAMES.len()];
-    let mut bytes = [0u64; PROTO_NAMES.len()];
-    for i in 0..(MAX_PROTOS as usize).min(PROTO_NAMES.len()) {
-        if let Ok(values) = map.get(&(i as u32), 0) {
-            for c in values.iter() {
-                packets[i] += c.packets;
-                bytes[i] += c.bytes;
-            }
-        }
-    }
-    (packets, bytes)
+fn log_packet(ev: &PacketEvent) {
+    let (src, dst) = if ev.family == FAMILY_V4 {
+        (
+            IpAddr::from([ev.src_addr[0], ev.src_addr[1], ev.src_addr[2], ev.src_addr[3]]),
+            IpAddr::from([ev.dst_addr[0], ev.dst_addr[1], ev.dst_addr[2], ev.dst_addr[3]]),
+        )
+    } else {
+        (IpAddr::from(ev.src_addr), IpAddr::from(ev.dst_addr))
+    };
+    let proto = PROTO_NAMES.get(ev.protocol as usize).copied().unwrap_or("?");
+    debug!(
+        "pkt {}:{} -> {}:{} {}B proto={} flags={:#04x}",
+        src,
+        u16::from_be(ev.src_port),
+        dst,
+        u16::from_be(ev.dst_port),
+        ev.len,
+        proto,
+        ev.tcp_flags,
+    );
 }
