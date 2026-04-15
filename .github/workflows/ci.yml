@@ -1,0 +1,66 @@
+# Continuous integration for flowscope.
+#
+# Two independent jobs:
+#   * `userspace` — formatting, lints and the test suite for the host-side
+#     crates (the workspace's default members), which build on stable Rust.
+#   * `ebpf-build` — a full release build, which drives the `aya-build` step in
+#     flowscope's build script to compile the eBPF object. That needs the
+#     nightly toolchain, `rust-src`, and the `bpf-linker` linker.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  userspace:
+    name: fmt, clippy & test (userspace)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      # Lint only the default (host-side) members; the eBPF crate needs the
+      # nightly bpf target and is covered by the dedicated build job below.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Test
+        run: cargo test --workspace
+
+  ebpf-build:
+    name: build eBPF object (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly toolchain with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      # bpf-linker turns the eBPF crate's LLVM bitcode into a loadable object;
+      # `aya-build` invokes it transparently during the release build.
+      - name: Install bpf-linker
+        run: cargo install bpf-linker --locked
+
+      - name: Release build (compiles the eBPF program via aya-build)
+        run: cargo build --release
