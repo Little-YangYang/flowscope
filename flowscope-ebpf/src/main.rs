@@ -22,7 +22,7 @@ use network_types::{
     udp::UdpHdr,
 };
 
-/// Combined per-protocol packet/byte counters; one lookup updates both.
+/// Per-protocol packet/byte counters (replaces the separate PACKETS/BYTES maps).
 #[map]
 static PROTO_STATS: PerCpuArray<ProtoCounter> = PerCpuArray::with_max_entries(MAX_PROTOS, 0);
 
@@ -34,22 +34,18 @@ static FLOWS: HashMap<FlowKey, FlowStats> = HashMap::with_max_entries(65536, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
-/// DNS question/answer summaries.
+/// Parsed DNS query/response metadata.
 #[map]
 static DNS_EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
 
-/// Sampled raw frames mirrored for pcap export.
+/// Raw packet captures (pcap source).
 #[map]
 static CAPTURE: RingBuf = RingBuf::with_byte_size(1024 * 1024, 0);
 
-/// Runtime configuration written by user space at startup:
-/// index 0 = capture_enabled, 1 = sample_modulo, 2 = dns_enabled.
+/// Runtime configuration set by user space at startup:
+///   [0] capture_enabled, [1] sample_modulo, [2] dns_enabled.
 #[map]
 static CONFIG: Array<u32> = Array::with_max_entries(4, 0);
-
-/// Per-CPU running packet index, used to drive deterministic sampling.
-#[map]
-static PKT_INDEX: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
@@ -61,21 +57,9 @@ fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> Result<*const T, ()> {
     Ok((start + offset) as *const T)
 }
 
-/// Copy 16 contiguous bytes from the packet at `offset` (e.g. an IPv6 address)
-/// with an explicit `data_end` bound so the verifier is satisfied.
 #[inline(always)]
-fn read_addr16(ctx: &XdpContext, offset: usize) -> Result<[u8; 16], ()> {
-    let mut out = [0u8; 16];
-    let start = ctx.data();
-    let end = ctx.data_end();
-    if start + offset + 16 > end {
-        return Err(());
-    }
-    let base = (start + offset) as *const u8;
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = unsafe { *base.add(i) };
-    }
-    Ok(out)
+fn config(idx: u32) -> u32 {
+    CONFIG.get(idx).copied().unwrap_or(0)
 }
 
 #[xdp]
@@ -90,32 +74,32 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     let eth: *const EthHdr = ptr_at(ctx, 0)?;
     let ether_type = unsafe { (*eth).ether_type };
 
-    let mut src_addr = [0u8; 16];
-    let mut dst_addr = [0u8; 16];
-    let family;
-    let proto;
+    // Resolve L3 family, protocol and addresses for v4 / v6.
+    let mut key = FlowKey::zeroed();
     let l4_off;
-
+    let proto;
     match ether_type {
         EtherType::Ipv4 => {
             let ip: *const Ipv4Hdr = ptr_at(ctx, EthHdr::LEN)?;
             proto = unsafe { (*ip).proto };
-            src_addr[..4].copy_from_slice(&unsafe { (*ip).src_addr }.to_ne_bytes());
-            dst_addr[..4].copy_from_slice(&unsafe { (*ip).dst_addr }.to_ne_bytes());
-            family = FAMILY_V4;
+            key.family = FAMILY_V4;
+            let src = unsafe { (*ip).src_addr }.to_ne_bytes();
+            let dst = unsafe { (*ip).dst_addr }.to_ne_bytes();
+            key.src_addr[..4].copy_from_slice(&src);
+            key.dst_addr[..4].copy_from_slice(&dst);
             l4_off = EthHdr::LEN + Ipv4Hdr::LEN;
         }
         EtherType::Ipv6 => {
             let ip: *const Ipv6Hdr = ptr_at(ctx, EthHdr::LEN)?;
             proto = unsafe { (*ip).next_hdr };
-            // src_addr sits 8 bytes into the fixed IPv6 header, dst_addr 24.
-            src_addr = read_addr16(ctx, EthHdr::LEN + 8)?;
-            dst_addr = read_addr16(ctx, EthHdr::LEN + 24)?;
-            family = FAMILY_V6;
+            key.family = FAMILY_V6;
+            key.src_addr = unsafe { (*ip).src_addr.in6_u.u6_addr8 };
+            key.dst_addr = unsafe { (*ip).dst_addr.in6_u.u6_addr8 };
             l4_off = EthHdr::LEN + Ipv6Hdr::LEN;
         }
         _ => return Ok(xdp_action::XDP_PASS),
     }
+    key.protocol = proto as u8;
 
     let bucket = match proto {
         IpProto::Tcp => PROTO_TCP,
@@ -125,7 +109,6 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     };
 
     let len = (ctx.data_end() - ctx.data()) as u64;
-    // Single combined lookup updates both counters.
     if let Some(c) = PROTO_STATS.get_ptr_mut(bucket) {
         unsafe {
             (*c).packets += 1;
@@ -165,19 +148,16 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
                 src_port = (*udp).source;
                 dst_port = (*udp).dest;
             }
+            // Port 53 either direction: surface the DNS query section.
+            if config(2) != 0 && (u16::from_be(src_port) == 53 || u16::from_be(dst_port) == 53) {
+                emit_dns(ctx, &key, l4_off, src_port);
+            }
         }
         _ => {}
     }
 
-    let key = FlowKey {
-        src_addr,
-        dst_addr,
-        src_port,
-        dst_port,
-        protocol: proto as u8,
-        family,
-        _pad: [0; 2],
-    };
+    key.src_port = src_port;
+    key.dst_port = dst_port;
 
     let now = unsafe { bpf_ktime_get_ns() };
     let syn = (tcp_flags & TCP_SYN != 0) as u32;
@@ -203,153 +183,135 @@ fn try_flowscope(ctx: &XdpContext) -> Result<u32, ()> {
     if let Some(mut entry) = EVENTS.reserve::<PacketEvent>(0) {
         entry.write(PacketEvent {
             timestamp_ns: now,
-            src_addr,
-            dst_addr,
+            src_addr: key.src_addr,
+            dst_addr: key.dst_addr,
             src_port,
             dst_port,
             len: len as u16,
             protocol: key.protocol,
             tcp_flags,
-            family,
+            family: key.family,
             _pad: [0; 7],
         });
         entry.submit(0);
     }
 
-    // DNS summary on UDP/53 in either direction when enabled.
-    let dns_enabled = CONFIG.get(2).map(|v| *v).unwrap_or(0);
-    if dns_enabled == 1
-        && proto == IpProto::Udp
-        && (u16::from_be(src_port) == 53 || u16::from_be(dst_port) == 53)
-    {
-        let _ = emit_dns(ctx, l4_off, src_addr, dst_addr, family, now);
+    // Optional raw capture, gated by CONFIG and a simple modulo sampler.
+    if config(0) != 0 {
+        let modulo = config(1).max(1);
+        if now % modulo as u64 == 0 {
+            capture_frame(ctx, now);
+        }
     }
-
-    // Sampled raw-frame capture, gated on CONFIG[0] and CONFIG[1].
-    maybe_capture(ctx, now, len);
 
     Ok(xdp_action::XDP_PASS)
 }
 
-/// Parse a minimal DNS header + first question and submit a [`DnsEvent`].
-fn emit_dns(
-    ctx: &XdpContext,
-    l4_off: usize,
-    src_addr: [u8; 16],
-    dst_addr: [u8; 16],
-    family: u8,
-    now: u64,
-) -> Result<(), ()> {
+/// Copy up to [`DNS_NAME_CAP`] bytes of the DNS query section into a ring event.
+fn emit_dns(ctx: &XdpContext, key: &FlowKey, l4_off: usize, src_port: u16) {
     let dns_off = l4_off + UdpHdr::LEN;
-    // header: id(2) flags(2) qdcount(2) ancount(2) nscount(2) arcount(2)
-    let id: *const [u8; 2] = ptr_at(ctx, dns_off)?;
-    let flags: *const [u8; 2] = ptr_at(ctx, dns_off + 2)?;
-    let txn_id = u16::from_be_bytes(unsafe { *id });
-    let flag_bytes = unsafe { *flags };
-    let is_response = (flag_bytes[0] & 0x80 != 0) as u8;
+    // DNS header: id(2) flags(2) qd(2) an(2) ns(2) ar(2) = 12 bytes.
+    let hdr: *const [u8; 12] = match ptr_at(ctx, dns_off) {
+        Ok(p) => p,
+        Err(()) => return,
+    };
+    let hdr = unsafe { &*hdr };
+    let txn_id = u16::from_be_bytes([hdr[0], hdr[1]]);
+    let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+    let is_response = ((flags >> 15) & 1) as u8;
 
-    // Copy the raw question name (label format) up to DNS_NAME_CAP bytes.
-    let qstart = dns_off + 12;
+    let mut ev = match DNS_EVENTS.reserve::<DnsEvent>(0) {
+        Some(e) => e,
+        None => return,
+    };
+    // SAFETY: we fully initialise the struct below before submitting.
+    let dst = ev.as_mut_ptr();
+    unsafe {
+        (*dst).timestamp_ns = bpf_ktime_get_ns();
+        (*dst).src_addr = key.src_addr;
+        (*dst).dst_addr = key.dst_addr;
+        (*dst).txn_id = txn_id;
+        (*dst).qtype = 0;
+        (*dst).qclass = 0;
+        (*dst).family = key.family;
+        (*dst).is_response = is_response;
+        (*dst)._pad = [0; 6];
+        (*dst).qname = [0; DNS_NAME_CAP];
+    }
+
+    // Copy the raw question section verbatim; user space decodes the labels.
+    let q_off = dns_off + 12;
     let data_end = ctx.data_end();
-    let qbase = (ctx.data() + qstart) as *const u8;
-    let mut qname = [0u8; DNS_NAME_CAP];
+    let mut copied = 0usize;
     let mut i = 0usize;
     while i < DNS_NAME_CAP {
-        let p = unsafe { qbase.add(i) };
+        let p = (ctx.data() + q_off + i) as *const u8;
         if (p as usize) + 1 > data_end {
             break;
         }
-        let byte = unsafe { *p };
-        let idx = i & (DNS_NAME_CAP - 1);
-        qname[idx] = byte;
-        i += 1;
-        if byte == 0 {
-            break;
+        unsafe {
+            (*dst).qname[i & (DNS_NAME_CAP - 1)] = *p;
         }
+        copied += 1;
+        i += 1;
     }
-    let qname_len = i as u16;
-
-    // qtype/qclass follow the (zero-terminated) name; bound-check before read.
-    let after = qstart + i;
-    let mut qtype = 0u16;
-    let mut qclass = 0u16;
-    if let Ok(qt) = ptr_at::<[u8; 2]>(ctx, after) {
-        qtype = u16::from_be_bytes(unsafe { *qt });
+    unsafe {
+        (*dst).qname_len = copied as u16;
     }
-    if let Ok(qc) = ptr_at::<[u8; 2]>(ctx, after + 2) {
-        qclass = u16::from_be_bytes(unsafe { *qc });
-    }
-
-    if let Some(mut entry) = DNS_EVENTS.reserve::<DnsEvent>(0) {
-        entry.write(DnsEvent {
-            timestamp_ns: now,
-            src_addr,
-            dst_addr,
-            txn_id,
-            qtype,
-            qclass,
-            qname_len,
-            family,
-            is_response,
-            _pad: [0; 6],
-            qname,
-        });
-        entry.submit(0);
-    }
-    Ok(())
+    let _ = src_port;
+    ev.submit(0);
 }
 
-/// Sample the frame for pcap export when capture is enabled and this packet's
-/// per-CPU index hits the sampling stride.
-fn maybe_capture(ctx: &XdpContext, now: u64, orig_len: u64) {
-    let enabled = CONFIG.get(0).map(|v| *v).unwrap_or(0);
-    if enabled != 1 {
-        return;
-    }
-    let modulo = CONFIG.get(1).map(|v| *v).unwrap_or(1).max(1) as u64;
+/// Copy up to [`CAP_SNAPLEN`] bytes of the Ethernet frame into the capture ring.
+///
+/// Verifier note: the byte copy is the tricky part. `orig_len` comes from the
+/// packet and is *not* an upper bound the verifier trusts, so we (a) clamp the
+/// copy length to the destination buffer with `min`, (b) mask the destination
+/// index with `CAP_SNAPLEN - 1` — `CAP_SNAPLEN` is a power of two, so the mask
+/// proves `0 <= idx < CAP_SNAPLEN` statically — and (c) re-check `data + i`
+/// against `data_end` inside the loop before every read so each access is
+/// provably within the packet.
+fn capture_frame(ctx: &XdpContext, now: u64) {
+    let data = ctx.data();
+    let data_end = ctx.data_end();
+    let orig_len = data_end.saturating_sub(data);
 
-    let idx = if let Some(p) = PKT_INDEX.get_ptr_mut(0) {
-        let cur = unsafe { *p };
-        unsafe { *p = cur.wrapping_add(1) };
-        cur
-    } else {
-        return;
+    let mut ev = match CAPTURE.reserve::<CaptureEvent>(0) {
+        Some(e) => e,
+        None => return,
     };
-    if idx % modulo != 0 {
-        return;
+    let dst = ev.as_mut_ptr();
+
+    // Clamp the number of bytes we will copy to the fixed buffer size.
+    let cap_len = if orig_len < CAP_SNAPLEN {
+        orig_len
+    } else {
+        CAP_SNAPLEN
+    };
+
+    unsafe {
+        (*dst).timestamp_ns = now;
+        (*dst).orig_len = orig_len as u16;
+        (*dst).cap_len = cap_len as u16;
+        (*dst)._pad = [0; 4];
+        (*dst).data = [0; CAP_SNAPLEN];
     }
 
-    let start = ctx.data();
-    let end = ctx.data_end();
-    let avail = end.saturating_sub(start);
-    let cap_len = if avail < CAP_SNAPLEN { avail } else { CAP_SNAPLEN };
-    let base = start as *const u8;
-
-    if let Some(mut entry) = CAPTURE.reserve::<CaptureEvent>(0) {
-        let mut ev = CaptureEvent {
-            timestamp_ns: now,
-            orig_len: orig_len as u16,
-            cap_len: cap_len as u16,
-            _pad: [0; 4],
-            data: [0u8; CAP_SNAPLEN],
-        };
-        // Bounded, masked copy with an explicit data_end check each iteration.
-        let mut i = 0usize;
-        while i < CAP_SNAPLEN {
-            if i >= cap_len {
-                break;
-            }
-            let p = unsafe { base.add(i) };
-            if (p as usize) + 1 > end {
-                break;
-            }
-            let didx = i & (CAP_SNAPLEN - 1);
-            ev.data[didx] = unsafe { *p };
-            i += 1;
+    let mut i = 0usize;
+    while i < cap_len {
+        let p = (data + i) as *const u8;
+        // Re-check the source pointer before each read so the verifier can
+        // prove the access stays inside the packet bounds.
+        if (p as usize) + 1 > data_end {
+            break;
         }
-        entry.write(ev);
-        entry.submit(0);
+        unsafe {
+            (*dst).data[i & (CAP_SNAPLEN - 1)] = *p;
+        }
+        i += 1;
     }
+
+    ev.submit(0);
 }
 
 #[cfg(not(test))]
