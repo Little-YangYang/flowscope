@@ -1,26 +1,26 @@
-use std::net::IpAddr;
-use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aya::{
-    maps::{Array, HashMap as AyaHashMap, RingBuf},
+    maps::{Array, HashMap as AyaHashMap, PerCpuArray, RingBuf},
     programs::{Xdp, XdpFlags},
 };
 use aya_log::EbpfLogger;
-use clap::Parser;
-use flowscope::cli::Args;
-use flowscope::config::Settings;
-use flowscope::flow::{monotonic_ns, FlowTable};
-use flowscope::pcap::PcapWriter;
-use flowscope::{analysis, dns, metrics, output};
 use flowscope_common::{
-    CaptureEvent, DnsEvent, PacketEvent, DNS_NAME_CAP, FAMILY_V4, PROTO_NAMES,
+    CaptureEvent, DnsEvent, FlowKey, FlowStats, PacketEvent, ProtoCounter, MAX_PROTOS, PROTO_NAMES,
 };
 use tokio::io::unix::AsyncFd;
-use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+
+use flowscope::analysis::top_talkers;
+use flowscope::cli::Args;
+use flowscope::config::Settings;
+use flowscope::dns::decode_qname;
+use flowscope::flow::{monotonic_ns, FlowTable};
+use flowscope::metrics;
+use flowscope::output::render;
+use flowscope::pcap::PcapWriter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -28,8 +28,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let args = Args::parse();
-    let settings = Settings::resolve(args)?;
+    let settings = Settings::resolve(Args::parse_args())?;
 
     let mut ebpf = aya::Ebpf::load(aya::include_bytes_aligned!(concat!(
         env!("OUT_DIR"),
@@ -39,15 +38,6 @@ async fn main() -> Result<()> {
 
     if let Err(e) = EbpfLogger::init(&mut ebpf) {
         warn!("failed to initialise eBPF logger: {e}");
-    }
-
-    // Push runtime configuration into the CONFIG array the eBPF program reads.
-    {
-        let mut config: Array<_, u32> =
-            Array::try_from(ebpf.map_mut("CONFIG").context("CONFIG map missing")?)?;
-        config.set(0, settings.capture_enabled as u32, 0)?;
-        config.set(1, settings.sample_modulo, 0)?;
-        config.set(2, settings.dns_enabled as u32, 0)?;
     }
 
     let program: &mut Xdp = ebpf
@@ -64,24 +54,35 @@ async fn main() -> Result<()> {
         settings.iface
     );
 
-    let mut flow_table = FlowTable::new(
-        AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?,
-        settings.idle_timeout,
-    );
-    let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
-    let mut events_fd = AsyncFd::new(ring)?;
-    let dns_ring = RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS missing")?)?;
-    let mut dns_fd = AsyncFd::new(dns_ring)?;
-    let capture_ring =
-        RingBuf::try_from(ebpf.take_map("CAPTURE").context("CAPTURE map missing")?)?;
-    let mut capture_fd = AsyncFd::new(capture_ring)?;
+    // Push runtime switches down to the kernel program.
+    let mut config: Array<_, u32> =
+        Array::try_from(ebpf.take_map("CONFIG").context("CONFIG map missing")?)?;
+    config.set(0, settings.pcap.is_some() as u32, 0)?;
+    config.set(1, settings.sample.max(1), 0)?;
+    config.set(2, settings.dns as u32, 0)?;
 
-    let mut pcap = match &settings.pcap_path {
-        Some(path) => Some(PcapWriter::create(path)?),
+    let proto_stats: PerCpuArray<_, ProtoCounter> = PerCpuArray::try_from(
+        ebpf.take_map("PROTO_STATS")
+            .context("PROTO_STATS map missing")?,
+    )?;
+    let flow_map: AyaHashMap<_, FlowKey, FlowStats> =
+        AyaHashMap::try_from(ebpf.take_map("FLOWS").context("FLOWS map missing")?)?;
+    let mut flow_table = FlowTable::new(flow_map, Duration::from_secs(settings.idle_timeout));
+
+    let events = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map missing")?)?;
+    let dns_events =
+        RingBuf::try_from(ebpf.take_map("DNS_EVENTS").context("DNS_EVENTS map missing")?)?;
+    let capture = RingBuf::try_from(ebpf.take_map("CAPTURE").context("CAPTURE map missing")?)?;
+    let mut events_fd = AsyncFd::new(events)?;
+    let mut dns_fd = AsyncFd::new(dns_events)?;
+    let mut capture_fd = AsyncFd::new(capture)?;
+
+    let mut pcap_writer = match &settings.pcap {
+        Some(path) => Some(PcapWriter::create(path).context("failed to create pcap file")?),
         None => None,
     };
 
-    // Shared Prometheus body, refreshed each tick and served by the metrics task.
+    // Optional Prometheus endpoint.
     let metrics_body = Arc::new(Mutex::new(String::new()));
     if let Some(addr) = settings.metrics_addr {
         let body = metrics_body.clone();
@@ -90,32 +91,57 @@ async fn main() -> Result<()> {
                 warn!("metrics server stopped: {e}");
             }
         });
+        info!("serving Prometheus metrics on {addr}");
     }
 
+    let start_ns = monotonic_ns();
     let mut events_seen: u64 = 0;
-    let mut dns_queries: u64 = 0;
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut dns_seen: u64 = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(settings.interval));
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
+            _ = tokio::signal::ctrl_c() => {
+                let uptime = Duration::from_nanos(monotonic_ns().saturating_sub(start_ns));
                 let flows = flow_table.snapshot()?;
-                let talkers = analysis::top_talkers(&flows, settings.top_n);
-                output::render(settings.format, &flows, &talkers, events_seen);
-                let evicted = flow_table.evict_idle(monotonic_ns())?;
+                info!(
+                    "shutting down: {} flows, {} packet events, {} dns queries, uptime {:?}",
+                    flows.len(),
+                    events_seen,
+                    dns_seen,
+                    uptime,
+                );
+                break;
+            }
+            _ = tick.tick() => {
+                let now = monotonic_ns();
+                let evicted = flow_table.evict_idle(now)?;
                 if evicted > 0 {
                     debug!("evicted {evicted} idle flows");
                 }
-                let mut body = metrics_body.lock().await;
-                *body = metrics::render_prometheus(&flows, events_seen, dns_queries);
+                let flows = flow_table.snapshot()?;
+                let talkers = top_talkers(&flows, settings.top);
+                render(settings.format, &flows, &talkers, events_seen);
+                let body = build_prometheus_body(
+                    &proto_stats,
+                    flows.len() as u64,
+                    events_seen,
+                    dns_seen,
+                );
+                if let Ok(mut slot) = metrics_body.lock() {
+                    *slot = body;
+                }
             }
             guard = events_fd.readable_mut() => {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
-                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const PacketEvent) };
+                    let ev: PacketEvent = read_event(&item);
                     events_seen += 1;
-                    log_packet(&ev);
+                    debug!(
+                        "pkt {}B proto={} flags={:#04x} family={}",
+                        ev.len, ev.protocol, ev.tcp_flags, ev.family
+                    );
                 }
                 guard.clear_ready();
             }
@@ -123,16 +149,12 @@ async fn main() -> Result<()> {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
-                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const DnsEvent) };
-                    dns_queries += 1;
-                    let qname_len = (ev.qname_len as usize).min(DNS_NAME_CAP);
-                    let name = dns::decode_qname(&ev.qname, qname_len);
+                    let ev: DnsEvent = read_event(&item);
+                    dns_seen += 1;
+                    let name = decode_qname(&ev.qname, ev.qname_len as usize);
                     debug!(
-                        "dns {} {} {} txn={:#06x}",
-                        if ev.is_response != 0 { "resp" } else { "query" },
-                        dns::qtype_name(ev.qtype),
-                        name,
-                        ev.txn_id
+                        "dns txn={:#06x} {} qtype={} response={}",
+                        ev.txn_id, name, ev.qtype, ev.is_response
                     );
                 }
                 guard.clear_ready();
@@ -141,36 +163,66 @@ async fn main() -> Result<()> {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
-                    let ev = unsafe { ptr::read_unaligned(item.as_ptr() as *const CaptureEvent) };
-                    if let Some(writer) = pcap.as_mut() {
-                        let cap = (ev.cap_len as usize).min(ev.data.len());
-                        writer.write(ev.timestamp_ns, ev.orig_len as u32, &ev.data[..cap])?;
+                    let ev: CaptureEvent = read_event(&item);
+                    if let Some(writer) = pcap_writer.as_mut() {
+                        let cap = ev.cap_len as usize;
+                        if let Err(e) = writer.write(ev.timestamp_ns, ev.orig_len, &ev.data[..cap]) {
+                            warn!("pcap write failed: {e}");
+                        }
                     }
                 }
                 guard.clear_ready();
             }
         }
     }
+
+    Ok(())
 }
 
-fn log_packet(ev: &PacketEvent) {
-    let (src, dst) = if ev.family == FAMILY_V4 {
-        (
-            IpAddr::from([ev.src_addr[0], ev.src_addr[1], ev.src_addr[2], ev.src_addr[3]]),
-            IpAddr::from([ev.dst_addr[0], ev.dst_addr[1], ev.dst_addr[2], ev.dst_addr[3]]),
-        )
-    } else {
-        (IpAddr::from(ev.src_addr), IpAddr::from(ev.dst_addr))
-    };
-    let proto = PROTO_NAMES.get(ev.protocol as usize).copied().unwrap_or("?");
-    debug!(
-        "pkt {}:{} -> {}:{} {}B proto={} flags={:#04x}",
-        src,
-        u16::from_be(ev.src_port),
-        dst,
-        u16::from_be(ev.dst_port),
-        ev.len,
-        proto,
-        ev.tcp_flags,
-    );
+/// Copy a ring-buffer record out of the (possibly unaligned) mapped slice.
+fn read_event<T: Copy>(item: &[u8]) -> T {
+    debug_assert!(item.len() >= core::mem::size_of::<T>());
+    unsafe { core::ptr::read_unaligned(item.as_ptr() as *const T) }
 }
+
+/// Render the current counters into a Prometheus exposition body. Per-CPU
+/// protocol slots are summed across CPUs before being emitted.
+fn build_prometheus_body(
+    proto_stats: &PerCpuArray<aya::maps::MapData, ProtoCounter>,
+    flows: u64,
+    packet_events: u64,
+    dns_queries: u64,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# HELP flowscope_packets_total Packets seen per protocol.");
+    let _ = writeln!(out, "# TYPE flowscope_packets_total counter");
+    let _ = writeln!(out, "# HELP flowscope_bytes_total Bytes seen per protocol.");
+    let _ = writeln!(out, "# TYPE flowscope_bytes_total counter");
+    for (i, name) in PROTO_NAMES.iter().enumerate() {
+        let (mut packets, mut bytes) = (0u64, 0u64);
+        if let Ok(values) = proto_stats.get(&(i as u32), 0) {
+            for v in values.iter() {
+                packets += v.packets;
+                bytes += v.bytes;
+            }
+        }
+        let _ = writeln!(out, "flowscope_packets_total{{proto=\"{name}\"}} {packets}");
+        let _ = writeln!(out, "flowscope_bytes_total{{proto=\"{name}\"}} {bytes}");
+    }
+    let _ = writeln!(out, "# HELP flowscope_flows Live flows in the table.");
+    let _ = writeln!(out, "# TYPE flowscope_flows gauge");
+    let _ = writeln!(out, "flowscope_flows {flows}");
+    let _ = writeln!(out, "# HELP flowscope_packet_events_total Packet events streamed.");
+    let _ = writeln!(out, "# TYPE flowscope_packet_events_total counter");
+    let _ = writeln!(out, "flowscope_packet_events_total {packet_events}");
+    let _ = writeln!(out, "# HELP flowscope_dns_queries_total DNS queries observed.");
+    let _ = writeln!(out, "# TYPE flowscope_dns_queries_total counter");
+    let _ = writeln!(out, "flowscope_dns_queries_total {dns_queries}");
+    out
+}
+
+// Keep MAX_PROTOS referenced so a future protocol-count change is a compile
+// error here rather than a silent metrics mismatch.
+const _: () = assert!(MAX_PROTOS == 4);
