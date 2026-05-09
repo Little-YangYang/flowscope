@@ -22,6 +22,10 @@ use flowscope::metrics;
 use flowscope::output::render;
 use flowscope::pcap::PcapWriter;
 
+/// Upper bound on ring-buffer items consumed per readable wakeup. Draining in
+/// bounded batches keeps a packet flood from starving the periodic report tick.
+const DRAIN_BATCH: usize = 512;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -135,41 +139,59 @@ async fn main() -> Result<()> {
             guard = events_fd.readable_mut() => {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
-                while let Some(item) = ring.next() {
+                let mut drained = 0usize;
+                while drained < DRAIN_BATCH {
+                    let Some(item) = ring.next() else { break };
                     let ev: PacketEvent = read_event(&item);
                     events_seen += 1;
+                    drained += 1;
                     debug!(
                         "pkt {}B proto={} flags={:#04x} family={}",
                         ev.len, ev.protocol, ev.tcp_flags, ev.family
                     );
+                }
+                if drained == DRAIN_BATCH {
+                    debug!("EVENTS drain hit batch cap ({DRAIN_BATCH})");
                 }
                 guard.clear_ready();
             }
             guard = dns_fd.readable_mut() => {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
-                while let Some(item) = ring.next() {
+                let mut drained = 0usize;
+                while drained < DRAIN_BATCH {
+                    let Some(item) = ring.next() else { break };
                     let ev: DnsEvent = read_event(&item);
                     dns_seen += 1;
+                    drained += 1;
                     let name = decode_qname(&ev.qname, ev.qname_len as usize);
                     debug!(
                         "dns txn={:#06x} {} qtype={} response={}",
                         ev.txn_id, name, ev.qtype, ev.is_response
                     );
                 }
+                if drained == DRAIN_BATCH {
+                    debug!("DNS_EVENTS drain hit batch cap ({DRAIN_BATCH})");
+                }
                 guard.clear_ready();
             }
             guard = capture_fd.readable_mut() => {
                 let mut guard = guard?;
                 let ring = guard.get_inner_mut();
-                while let Some(item) = ring.next() {
+                let mut drained = 0usize;
+                while drained < DRAIN_BATCH {
+                    let Some(item) = ring.next() else { break };
                     let ev: CaptureEvent = read_event(&item);
+                    drained += 1;
                     if let Some(writer) = pcap_writer.as_mut() {
                         let cap = ev.cap_len as usize;
                         if let Err(e) = writer.write(ev.timestamp_ns, ev.orig_len, &ev.data[..cap]) {
                             warn!("pcap write failed: {e}");
                         }
                     }
+                }
+                if drained == DRAIN_BATCH {
+                    debug!("CAPTURE drain hit batch cap ({DRAIN_BATCH})");
                 }
                 guard.clear_ready();
             }
